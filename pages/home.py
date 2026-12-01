@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 
 from auth.service import change_password_authenticated, update_profile
 from config.database import test_connection
@@ -9,6 +10,8 @@ from utils.cpf import format_cpf
 def render_home() -> None:
     st.markdown(f"# Olá, {st.session_state.user_name.split()[0]} 👋")
     st.caption("Seu centro de controle de investimentos")
+    BRAPI_TOKEN = os.getenv("BRAPI_API_KEY", "").strip()
+    st.caption(BRAPI_TOKEN)
 
     try:
         portfolio = calculate_portfolio(int(st.session_state.user_id))
