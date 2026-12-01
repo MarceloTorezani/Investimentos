@@ -1,0 +1,4 @@
+-- Fase 2.2 - Carteira
+-- Nenhuma tabela nova e obrigatória nesta etapa.
+-- A carteira é calculada em tempo real a partir de usuarios, ativos e operacoes.
+-- Este arquivo fica reservado para futuras tabelas de cotações/posições materializadas.

@@ -1,0 +1,43 @@
+CREATE TABLE IF NOT EXISTS proventos (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    usuario_id BIGINT UNSIGNED NOT NULL,
+    ativo_id BIGINT UNSIGNED NOT NULL,
+    tipo VARCHAR(30) NOT NULL,
+    data_com DATE NULL,
+    data_ex DATE NULL,
+    data_pagamento DATE NOT NULL,
+    quantidade_base DECIMAL(24,8) NULL,
+    valor_por_unidade DECIMAL(24,8) NULL,
+    valor_bruto DECIMAL(24,8) NOT NULL,
+    imposto DECIMAL(24,8) NOT NULL DEFAULT 0,
+    valor_liquido DECIMAL(24,8) NOT NULL,
+    observacao TEXT NULL,
+    origem VARCHAR(20) NOT NULL DEFAULT 'MANUAL',
+    criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_proventos_usuario (usuario_id),
+    KEY idx_proventos_ativo (ativo_id),
+    KEY idx_proventos_pagamento (data_pagamento),
+    CONSTRAINT fk_proventos_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
+    CONSTRAINT fk_proventos_ativo FOREIGN KEY (ativo_id) REFERENCES ativos(id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS reinvestimentos_proventos (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    usuario_id BIGINT UNSIGNED NOT NULL,
+    provento_id BIGINT UNSIGNED NOT NULL,
+    operacao_id BIGINT UNSIGNED NULL,
+    data_reinvestimento DATE NOT NULL,
+    valor_reinvestido DECIMAL(24,8) NOT NULL,
+    observacao TEXT NULL,
+    criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_reinvest_usuario (usuario_id),
+    KEY idx_reinvest_provento (provento_id),
+    KEY idx_reinvest_operacao (operacao_id),
+    CONSTRAINT fk_reinvest_usuario FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
+    CONSTRAINT fk_reinvest_provento FOREIGN KEY (provento_id) REFERENCES proventos(id) ON DELETE CASCADE,
+    CONSTRAINT fk_reinvest_operacao FOREIGN KEY (operacao_id) REFERENCES operacoes(id) ON DELETE SET NULL,
+    UNIQUE KEY uq_reinvestimento_provento_operacao_data (usuario_id, provento_id, operacao_id, data_reinvestimento)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
