@@ -1,0 +1,303 @@
+from decimal import Decimal
+
+import pandas as pd
+import streamlit as st
+
+from services.portfolio_service import calculate_portfolio
+from services.performance_service import calculate_performance
+from services.quote_service import clear_quote_cache
+from services.snapshot_service import list_snapshots, recalculate_snapshots
+
+
+def _num(value: Decimal | None, decimals: int = 2) -> str:
+    if value is None:
+        return "-"
+    return f"{float(value):,.{decimals}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _brl(value: Decimal | None) -> str:
+    return "-" if value is None else f"R$ {_num(value, 2)}"
+
+
+def _original(value: Decimal | None, moeda: str) -> str:
+    if value is None:
+        return "-"
+    symbol = "US$" if moeda == "USD" else "R$"
+    return f"{symbol} {_num(value, 4)}"
+
+
+def _pct(value: Decimal | None) -> str:
+    return "-" if value is None else f"{_num(value, 2)}%"
+
+
+def _format_position_table(positions: list[dict]) -> pd.DataFrame:
+    rows = []
+    for pos in positions:
+        rows.append({
+            "Ativo": pos["codigo"],
+            "Tipo": pos["tipo_label"],
+            "Qtd.": float(pos["quantidade"]),
+            "Preço médio": _original(pos["custo_medio_unitario_original"], pos["moeda"]),
+            "Cotação atual": _original(pos["cotacao_atual_original"], pos["moeda"]),
+            "Valor de mercado": _brl(pos["valor_mercado_brl"]),
+            "Resultado": _brl(pos["resultado_nao_realizado_brl"]),
+            "Rentabilidade": _pct(pos["rentabilidade_pct"]),
+            "% carteira": _pct(pos["peso_carteira"]),
+        })
+    return pd.DataFrame(rows)
+
+
+def _history_dataframe(snapshots) -> pd.DataFrame:
+    rows = []
+    for s in snapshots:
+        rows.append({
+            "Data": s.data_snapshot,
+            "Patrimônio": float(s.patrimonio_brl),
+            "Custo das posições": float(s.custo_posicoes_brl),
+            "Resultado total": float(s.resultado_total_brl),
+            "Rentabilidade (%)": float(s.rentabilidade_pct),
+            "Resultado não realizado": float(s.resultado_nao_realizado_brl),
+            "Resultado realizado": float(s.resultado_realizado_brl),
+            "USD/BRL": float(s.usd_brl) if s.usd_brl is not None else None,
+            "Caixa BRL": float(s.saldo_caixa_brl) if s.saldo_caixa_brl is not None else None,
+            "Caixa USD": float(s.saldo_caixa_usd) if s.saldo_caixa_usd is not None else None,
+        })
+    return pd.DataFrame(rows)
+
+
+def render_history(usuario_id: int) -> None:
+    st.subheader("Histórico da carteira")
+    st.caption("Os snapshots são salvos no fechamento de cada mês e podem ser corrigidos após alterações nas compras e vendas.")
+
+    snapshots = list_snapshots(usuario_id)
+    if not snapshots:
+        st.info("Ainda não existe histórico mensal. Configure a rotina mensal no servidor para salvar o primeiro fechamento.")
+        return
+
+    history = _history_dataframe(snapshots)
+    chart_data = history[["Data", "Patrimônio", "Custo das posições"]].set_index("Data")
+    st.line_chart(chart_data, use_container_width=True)
+
+    result_data = history[["Data", "Resultado total"]].set_index("Data")
+    st.line_chart(result_data, use_container_width=True)
+
+    st.dataframe(
+        history.sort_values("Data", ascending=False)
+            .style.format({
+                "Patrimônio": "R$ {:,.2f}",
+                "Custo das posições": "R$ {:,.2f}",
+                "Resultado total": "R$ {:,.2f}",
+                "Rentabilidade (%)": "{:,.2f}%",
+                "Resultado não realizado": "R$ {:,.2f}",
+                "Resultado realizado": "R$ {:,.2f}",
+                "USD/BRL": "{:,.4f}",
+                "Caixa BRL": "R$ {:,.2f}",
+                "Caixa USD": "US$ {:,.2f}",
+            }, na_rep="—"),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def render_performance(usuario_id: int, portfolio: dict) -> None:
+    st.subheader("Rentabilidade ajustada aos fluxos")
+    try:
+        performance = calculate_performance(usuario_id, portfolio)
+    except Exception as exc:
+        st.error("Não foi possível calcular a rentabilidade ajustada aos fluxos.")
+        st.code(str(exc))
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("XIRR / MWR anualizada", _pct(performance["xirr_pct"]))
+    c2.metric("TWR acumulada", _pct(performance["twr_pct"]))
+    c3.metric("TWR anualizada", _pct(performance["twr_anualizada_pct"]))
+    c4.metric("Ganho econômico acumulado", _brl(portfolio["resultado_economico_com_proventos_brl"]))
+
+    st.caption(
+        f"Resultado realizado: {_brl(portfolio['resultado_realizado_brl'])} | "
+        f"Resultado não realizado: {_brl(portfolio['resultado_nao_realizado_brl'])} | "
+        f"Proventos líquidos confirmados: {_brl(portfolio['proventos_liquido_brl'])}"
+    )
+    if not performance["valuation_disponivel"]:
+        st.warning("O XIRR depende de avaliações completas. Atualize as cotações do Tesouro Direto e cadastre os períodos de SELIC/CDI/IPCA que faltam.")
+    elif performance["xirr_pct"] is None:
+        st.info("Ainda não há fluxos com entradas e saídas suficientes para encontrar uma XIRR.")
+
+    if performance["twr_pct"] is None:
+        st.info("O TWR aparecerá depois que houver pelo menos dois snapshots válidos da carteira.")
+    elif performance["twr_data_inicio"] and performance["twr_data_fim"]:
+        st.caption(
+            f"TWR calculada entre {performance['twr_data_inicio']:%d/%m/%Y} e "
+            f"{performance['twr_data_fim']:%d/%m/%Y}, com "
+            f"{performance['twr_snapshots']} snapshots disponíveis."
+        )
+
+    if performance["proventos_sem_confirmacao"]:
+        st.warning(
+            f"{performance['proventos_sem_confirmacao']} provento(s) pago(s) sem imposto/câmbio confirmado "
+            "ficaram fora do XIRR e do TWR."
+        )
+
+    st.caption(
+        "Na XIRR, cada compra é um aporte negativo; vendas e proventos líquidos confirmados são retiradas positivas. "
+        "O valor final considera apenas as posições abertas; o caixa parado fica fora do cálculo."
+    )
+    st.caption(
+        "O TWR usa compras como aportes e vendas/proventos como retiradas, excluindo o caixa dos snapshots. "
+        "Ele encadeia retornos Modified Dietz entre fechamentos mensais e pode desconsiderar o tempo em que o dinheiro ficou parado."
+    )
+
+    if performance["twr_intervalos"]:
+        frame = pd.DataFrame([{
+            "Início": row["data_inicio"],
+            "Fim": row["data_fim"],
+            "Fluxos no período": float(row["fluxos_brl"]),
+            "TWR do período": float(row["rentabilidade_pct"]),
+        } for row in performance["twr_intervalos"]])
+        st.dataframe(
+            frame.style.format({
+                "Fluxos no período": "R$ {:,.2f}",
+                "TWR do período": "{:,.2f}%",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def render_carteira() -> None:
+    st.title("Carteira")
+    st.caption("Patrimônio, valor de mercado e valorização com cotações atuais da BRAPI.")
+
+    uid = int(st.session_state.user_id)
+    top_a, top_b, top_c = st.columns([1.2, 2.0, 2.8])
+    with top_a:
+        if st.button("Atualizar cotações", key="btn_atualizar_cotacoes", use_container_width=True):
+            clear_quote_cache()
+            st.rerun()
+    with top_b:
+        with st.form("recalculate_snapshots_form"):
+            confirm_recalculate = st.checkbox("Confirmo recalcular o histórico", key="confirm_snapshot_recalc")
+            recalculate = st.form_submit_button("Corrigir snapshots", use_container_width=True)
+        if recalculate:
+            if not confirm_recalculate:
+                st.error("Confirme a correção antes de continuar.")
+            else:
+                try:
+                    result = recalculate_snapshots(uid)
+                    st.success(f"{result['atualizados']} snapshot(s) recalculado(s).")
+                    for skipped in result["ignorados"]:
+                        st.warning(f"Snapshot não recalculado: {skipped}")
+                except Exception as exc:
+                    st.error("Não foi possível corrigir os snapshots.")
+                    st.code(str(exc))
+
+    try:
+        portfolio = calculate_portfolio(uid)
+    except Exception as exc:
+        st.error("Não foi possível calcular a carteira.")
+        st.code(str(exc))
+        return
+
+    positions = portfolio["posicoes"]
+    if portfolio["quote_errors"]:
+        for err in portfolio["quote_errors"]:
+            st.warning(err)
+        st.caption("Ativos sem cotação não entram no patrimônio até que a BRAPI disponibilize o preço.")
+    for err in portfolio.get("renda_fixa_erros", []):
+        st.warning(err)
+    pending_bonus_costs = portfolio.get("bonificacao_custo_pendente", [])
+    if pending_bonus_costs:
+        st.warning(
+            "Falta o custo fiscal informado pela administração para bonificações de: "
+            + ", ".join(pending_bonus_costs)
+            + ". O preço médio exibido ainda não inclui esse custo."
+        )
+
+    market = portfolio["patrimonio_brl"]
+    total_result = portfolio["resultado_total_brl"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Patrimônio total", _brl(market))
+    c2.metric("Custo das posições", _brl(portfolio["total_custo_brl"]))
+    c3.metric("Resultado total", _brl(total_result), delta=_brl(total_result))
+    c4.metric("Rentabilidade", _pct(portfolio["rentabilidade_total_pct"]), delta=_pct(portfolio["rentabilidade_total_pct"]))
+
+    c5, c6, c7, c8, c9 = st.columns(5)
+    c5.metric("Resultado realizado", _brl(portfolio["resultado_realizado_brl"]))
+    c6.metric("Resultado não realizado", _brl(portfolio["resultado_nao_realizado_brl"]))
+    c7.metric("USD/BRL", _num(portfolio["usd_brl"], 4) if portfolio["usd_brl"] else "-")
+    c8.metric("Caixa em BRL", _brl(portfolio["saldo_caixa_brl"]))
+    c9.metric("Caixa em USD", f"US$ {_num(portfolio['saldo_caixa_usd'])}")
+
+    st.divider()
+    tab_pos, tab_hist, tab_perf = st.tabs(["Posições", "Histórico", "Rentabilidade"])
+
+    with tab_hist:
+        render_history(uid)
+
+    with tab_perf:
+        render_performance(uid, portfolio)
+
+    with tab_pos:
+        rf_positions = portfolio.get("renda_fixa_posicoes", [])
+        if not positions and not rf_positions:
+            st.info("Sua carteira ainda não possui posições abertas. Cadastre compras em Aportes ou aplicações em Renda fixa para começar.")
+            return
+
+        if positions:
+            f1, f2 = st.columns([1.5, 2.5])
+            tipos = ["Todos"] + sorted({p["tipo_label"] for p in positions})
+            filtro_tipo = f1.selectbox("Filtrar por tipo", tipos, key="carteira_filtro_tipo")
+            filtro_codigo = f2.selectbox("Filtrar por ativo", ["Todos"] + [p["codigo"] for p in positions], key="carteira_filtro_ativo")
+
+            filtered = positions
+            if filtro_tipo != "Todos":
+                filtered = [p for p in filtered if p["tipo_label"] == filtro_tipo]
+            if filtro_codigo != "Todos":
+                filtered = [p for p in filtered if p["codigo"] == filtro_codigo]
+
+            st.dataframe(_format_position_table(filtered), use_container_width=True, hide_index=True)
+            st.caption(f"{len(filtered)} posição(ões) de renda variável aberta(s). Cotações são atualizadas pela BRAPI.")
+
+            st.divider()
+            st.subheader("Detalhamento da renda variável")
+            selected_code = st.selectbox("Selecione um ativo", [p["codigo"] for p in filtered], key="carteira_ativo_detalhe")
+            selected = next(p for p in filtered if p["codigo"] == selected_code)
+
+            d1, d2, d3, d4, d5 = st.columns(5)
+            d1.metric("Quantidade", _num(selected["quantidade"], 8))
+            d2.metric("Preço médio", _original(selected["custo_medio_unitario_original"], selected["moeda"]))
+            d3.metric("Cotação atual", _original(selected["cotacao_atual_original"], selected["moeda"]))
+            d4.metric("Valor de mercado", _brl(selected["valor_mercado_brl"]))
+            d5.metric("Resultado", _brl(selected["resultado_nao_realizado_brl"]), delta=_pct(selected["rentabilidade_pct"]))
+
+            if selected["nome"]:
+                st.caption(f"{selected['codigo']} — {selected['nome']}")
+            if selected["variacao_dia_pct"] is not None:
+                st.caption(f"Variação no dia: {_pct(selected['variacao_dia_pct'])}")
+            if selected["atualizado_em"]:
+                st.caption(f"Cotação informada pela BRAPI em {selected['atualizado_em'].strftime('%d/%m/%Y %H:%M:%S')}")
+
+            if selected["tipo"] in {"STOCK", "ETF"}:
+                st.info("Stocks e ETFs internacionais são exibidos em BRL usando a cotação em USD e o USD/BRL atual da BRAPI. O custo histórico usa o câmbio registrado na operação.")
+
+        if rf_positions:
+            st.divider()
+            st.subheader("Posições de renda fixa")
+            st.dataframe(pd.DataFrame([{
+                "Investimento": p["codigo"],
+                "Produto": p["produto"],
+                "Indexador": p["indexador"],
+                "Aplicado líquido": float(p["custo_posicao_brl"]),
+                "Saldo líquido atual": float(p["valor_mercado_brl"]),
+                "Resultado": float(p["resultado_nao_realizado_brl"]),
+                "Rentabilidade": float(p["rentabilidade_pct"]),
+                "Vencimento": p["data_vencimento"] or "—",
+            } for p in rf_positions]).style.format({
+                "Aplicado líquido": "R$ {:,.2f}",
+                "Saldo líquido atual": "R$ {:,.2f}",
+                "Resultado": "R$ {:,.2f}",
+                "Rentabilidade": "{:,.2f}%",
+            }), use_container_width=True, hide_index=True)
+            st.caption("Os saldos de renda fixa são os valores líquidos informados manualmente no módulo Renda fixa.")
