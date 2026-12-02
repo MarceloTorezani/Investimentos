@@ -1,6 +1,6 @@
-"""Save one automatic portfolio snapshot per user on the last calendar day of each month."""
+"""Refresh indexed values daily and rebuild monthly snapshots at each month-end."""
 
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -9,9 +9,8 @@ from sqlalchemy import select
 from database import cash_models, fixed_income_models, investment_models, models, proventos_models, snapshot_models, sync_models  # noqa: F401
 from config.database import get_session
 from database.models import Usuario
-from database.snapshot_models import PortfolioSnapshot
-from services.portfolio_service import calculate_portfolio
-from services.snapshot_service import refresh_indexed_fixed_income_snapshots, save_daily_snapshot
+from services.monthly_snapshot_rebuild_service import rebuild_monthly_snapshots
+from services.snapshot_service import refresh_indexed_fixed_income_snapshots
 
 
 def main() -> None:
@@ -31,18 +30,24 @@ def main() -> None:
         print(f"{today:%d/%m/%Y} não é o último dia do mês; nenhum novo snapshot foi salvo.")
         return
 
-    saved_count = 0
+    rebuilt_count = 0
     for usuario_id in user_ids:
-        portfolio = calculate_portfolio(int(usuario_id))
-        if not portfolio["posicoes"] and not portfolio["saldo_caixa_brl"] and not portfolio["saldo_caixa_usd"]:
+        try:
+            result = rebuild_monthly_snapshots(int(usuario_id), today=today)
+        except Exception as exc:
+            print(f"Usuário {usuario_id}: falha ao reconstruir histórico mensal: {exc}")
             continue
-        saved, message = save_daily_snapshot(
-            int(usuario_id), portfolio, force=True, snapshot_date=today
-        )
-        print(f"Usuário {usuario_id}: {message}")
-        saved_count += int(saved)
+        rebuilt_count += int(result.get("criados", 0)) + int(result.get("atualizados", 0))
+        if result.get("erros") or result.get("ignorados"):
+            print(f"Usuário {usuario_id}: {result}")
+        else:
+            print(
+                f"Usuário {usuario_id}: {result.get('criados', 0)} criado(s), "
+                f"{result.get('atualizados', 0)} atualizado(s), "
+                f"{result.get('meses_processados', 0)} mês(es) reconstruído(s)."
+            )
 
-    print(f"Fechamento mensal de {today:%d/%m/%Y}: {saved_count} snapshot(s) salvo(s).")
+    print(f"Fechamento mensal de {today:%d/%m/%Y}: {rebuilt_count} snapshot(s) criado(s) ou atualizado(s).")
 
 
 if __name__ == "__main__":

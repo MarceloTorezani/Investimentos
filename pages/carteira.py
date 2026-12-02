@@ -6,7 +6,8 @@ import streamlit as st
 from services.portfolio_service import calculate_portfolio
 from services.performance_service import calculate_performance
 from services.quote_service import clear_quote_cache
-from services.snapshot_service import list_snapshots, recalculate_snapshots
+from services.snapshot_service import list_snapshots
+from services.monthly_snapshot_rebuild_service import rebuild_monthly_snapshots
 from services.brapi_fixed_income import clear_fixed_income_api_cache
 
 
@@ -100,11 +101,11 @@ def _history_dataframe(snapshots) -> pd.DataFrame:
 
 def render_history(usuario_id: int) -> None:
     st.subheader("Histórico da carteira")
-    st.caption("Os snapshots são salvos no fechamento de cada mês e podem ser corrigidos após alterações nas compras e vendas.")
+    st.caption("Os snapshots são reconstruídos no fechamento de cada mês desde a primeira aplicação, com séries históricas de mercado.")
 
     snapshots = list_snapshots(usuario_id)
     if not snapshots:
-        st.info("Ainda não existe histórico mensal. Configure a rotina mensal no servidor para salvar o primeiro fechamento.")
+        st.info("Ainda não existe histórico mensal. Use **Reconstruir snapshots históricos** para carregar os fechamentos desde a primeira aplicação.")
         return
 
     history = _history_dataframe(snapshots)
@@ -210,20 +211,32 @@ def render_carteira() -> None:
             clear_fixed_income_api_cache()
             st.rerun()
     with top_b:
-        with st.form("recalculate_snapshots_form"):
-            confirm_recalculate = st.checkbox("Confirmo recalcular o histórico", key="confirm_snapshot_recalc")
-            recalculate = st.form_submit_button("Corrigir snapshots", use_container_width=True)
-        if recalculate:
-            if not confirm_recalculate:
-                st.error("Confirme a correção antes de continuar.")
+        with st.form("rebuild_monthly_snapshots_form"):
+            confirm_rebuild = st.checkbox(
+                "Confirmo buscar novamente os dados históricos e substituir os fechamentos mensais",
+                key="confirm_monthly_snapshot_rebuild",
+            )
+            rebuild = st.form_submit_button("Reconstruir snapshots históricos", use_container_width=True)
+        if rebuild:
+            if not confirm_rebuild:
+                st.error("Confirme a reconstrução antes de continuar.")
             else:
                 try:
-                    result = recalculate_snapshots(uid)
-                    st.success(f"{result['atualizados']} snapshot(s) recalculado(s).")
-                    for skipped in result["ignorados"]:
-                        st.warning(f"Snapshot não recalculado: {skipped}")
+                    with st.spinner("Consultando preços, proventos e índices históricos; isso pode levar alguns minutos..."):
+                        result = rebuild_monthly_snapshots(uid)
+                    st.success(
+                        f"Reconstrução processada: {result.get('criados', 0)} snapshot(s) criado(s), "
+                        f"{result.get('atualizados', 0)} atualizado(s), {result.get('removidos', 0)} "
+                        f"registro(s) diário(s) legado(s) removido(s), em {result.get('meses_processados', 0)} mês(es). "
+                        f"Proventos: {result.get('proventos_criados', 0)} novos e "
+                        f"{result.get('proventos_atualizados', 0)} atualizados."
+                    )
+                    for error in result.get("erros", []):
+                        st.error(error)
+                    for skipped in result.get("ignorados", []):
+                        st.warning(f"Mês não reconstruído: {skipped}")
                 except Exception as exc:
-                    st.error("Não foi possível corrigir os snapshots.")
+                    st.error("Não foi possível reconstruir os snapshots históricos.")
                     st.code(str(exc))
 
     try:
