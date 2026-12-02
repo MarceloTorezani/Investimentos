@@ -143,6 +143,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
     fixed_income_unrealized = ZERO
     fixed_income_complete = True
     fixed_income_errors = []
+    fixed_income_ipca_estimado = []
     for item in fixed_income:
         fixed_income_purchases += item["aplicacoes"]
         fixed_income_sales += item["recebimentos"] - item["impostos_pagos"]
@@ -153,11 +154,13 @@ def calculate_portfolio(usuario_id: int) -> dict:
         if item["quantidade"] <= ZERO:
             continue
         record = item["registro"]
+        if item.get("ipca_estimado"):
+            fixed_income_ipca_estimado.append(record.tesouro_titulo or record.descricao)
         value = item["valor_mercado_brl"]
         if value is None:
             fixed_income_complete = False
             if not item.get("calculation_error"):
-                reason = "sem preço de mercado importado para o Tesouro Direto" if record.produto == "Tesouro Direto" else "valor atual não calculado"
+                reason = "sem cotação atual retornada pela BRAPI para o Tesouro Direto" if record.produto == "Tesouro Direto" else "valor atual não calculado"
                 fixed_income_errors.append(f"{record.descricao}: {reason}.")
             continue
         cost = item["custo_posicao_brl"]
@@ -165,7 +168,9 @@ def calculate_portfolio(usuario_id: int) -> dict:
         fixed_income_market += value
         fixed_income_unrealized += item["resultado_nao_realizado_brl"]
         fixed_income_positions.append({
-            "renda_fixa_id": int(record.id), "codigo": record.descricao,
+            "renda_fixa_id": int(record.id),
+            "codigo": item.get("tesouro_titulo_calculado") or record.tesouro_titulo or record.descricao,
+            "tesouro_symbol": item.get("tesouro_symbol_calculado") or record.tesouro_symbol,
             "nome": record.emissor or "", "tipo": "RENDA_FIXA",
             "tipo_label": "Renda fixa", "produto": record.produto,
             "indexador": record.indexador, "moeda": "BRL",
@@ -178,7 +183,10 @@ def calculate_portfolio(usuario_id: int) -> dict:
             "preco_unitario_atual": item["preco_unitario_atual"],
             "imposto_estimado_brl": item["imposto_estimado_brl"],
             "aliquota_ir": item["aliquota_ir"], "data_cotacao": item["data_cotacao"],
-            "tesouro_titulo": record.tesouro_titulo,
+            "tesouro_titulo": item.get("tesouro_titulo_calculado") or record.tesouro_titulo,
+            "ipca_estimado": item.get("ipca_estimado", False),
+            "taxa_percentual": record.taxa_percentual, "isento_ir": record.isento_ir,
+            "aplicacao_id": int(record.id),
         })
     total_cost += fixed_income_cost
     total_realized += fixed_income_realized
@@ -249,6 +257,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
         "posicoes": current,
         "renda_fixa_posicoes": fixed_income_positions,
         "renda_fixa_erros": fixed_income_errors,
+        "renda_fixa_ipca_estimado": sorted(set(fixed_income_ipca_estimado)),
         "bonificacao_custo_pendente": [v["codigo"] for v in states.values() if v.get("bonificacao_custo_pendente")],
         "ativos": list(states.values()),
         "total_custo_brl": total_cost,

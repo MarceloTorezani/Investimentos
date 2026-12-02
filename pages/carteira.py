@@ -7,6 +7,7 @@ from services.portfolio_service import calculate_portfolio
 from services.performance_service import calculate_performance
 from services.quote_service import clear_quote_cache
 from services.snapshot_service import list_snapshots, recalculate_snapshots
+from services.brapi_fixed_income import clear_fixed_income_api_cache
 
 
 def _num(value: Decimal | None, decimals: int = 2) -> str:
@@ -45,6 +46,38 @@ def _format_position_table(positions: list[dict]) -> pd.DataFrame:
             "% carteira": _pct(pos["peso_carteira"]),
         })
     return pd.DataFrame(rows)
+
+
+def _group_fixed_income_positions(positions: list[dict]) -> list[dict]:
+    grouped = {}
+    for position in positions:
+        if position["produto"] == "Tesouro Direto":
+            key = ("Tesouro Direto", position.get("tesouro_symbol") or position["codigo"])
+        else:
+            key = (
+                position["produto"], position["codigo"].strip().casefold(),
+                position.get("nome", "").strip().casefold(), position["indexador"],
+                str(position.get("taxa_percentual") or ""), position.get("data_vencimento"),
+                bool(position.get("isento_ir")),
+            )
+        grouped.setdefault(key, []).append(position)
+    result = []
+    for group in grouped.values():
+        first = group[0]
+        cost = sum((item["custo_posicao_brl"] for item in group), Decimal("0"))
+        market = sum((item["valor_mercado_brl"] for item in group), Decimal("0"))
+        quantity = sum((item["quantidade"] for item in group), Decimal("0"))
+        result.append({
+            **first,
+            "codigo": first.get("tesouro_titulo") or first["codigo"],
+            "quantidade": quantity,
+            "custo_posicao_brl": cost,
+            "valor_mercado_brl": market,
+            "resultado_nao_realizado_brl": market - cost,
+            "rentabilidade_pct": (market - cost) / cost * Decimal("100") if cost > 0 else Decimal("0"),
+            "aplicacoes_count": len(group),
+        })
+    return result
 
 
 def _history_dataframe(snapshots) -> pd.DataFrame:
@@ -120,7 +153,7 @@ def render_performance(usuario_id: int, portfolio: dict) -> None:
         f"Proventos líquidos confirmados: {_brl(portfolio['proventos_liquido_brl'])}"
     )
     if not performance["valuation_disponivel"]:
-        st.warning("O XIRR depende de avaliações completas. Atualize as cotações do Tesouro Direto e cadastre os períodos de SELIC/CDI/IPCA que faltam.")
+        st.warning("O XIRR depende de avaliações completas. Confira a conexão com a BRAPI para obter os indicadores macroeconômicos e as cotações do Tesouro Direto.")
     elif performance["xirr_pct"] is None:
         st.info("Ainda não há fluxos com entradas e saídas suficientes para encontrar uma XIRR.")
 
@@ -174,6 +207,7 @@ def render_carteira() -> None:
     with top_a:
         if st.button("Atualizar cotações", key="btn_atualizar_cotacoes", use_container_width=True):
             clear_quote_cache()
+            clear_fixed_income_api_cache()
             st.rerun()
     with top_b:
         with st.form("recalculate_snapshots_form"):
@@ -206,6 +240,9 @@ def render_carteira() -> None:
         st.caption("Ativos sem cotação não entram no patrimônio até que a BRAPI disponibilize o preço.")
     for err in portfolio.get("renda_fixa_erros", []):
         st.warning(err)
+    estimated_ipca = portfolio.get("renda_fixa_ipca_estimado", [])
+    if estimated_ipca:
+        st.info("IPCA estimado em 0,3% ao mês nas posições: " + ", ".join(estimated_ipca) + ". O cálculo será atualizado após a BRAPI publicar o índice e renovar o cache temporário.")
     pending_bonus_costs = portfolio.get("bonificacao_custo_pendente", [])
     if pending_bonus_costs:
         st.warning(
@@ -285,8 +322,10 @@ def render_carteira() -> None:
         if rf_positions:
             st.divider()
             st.subheader("Posições de renda fixa")
+            grouped_rf_positions = _group_fixed_income_positions(rf_positions)
             st.dataframe(pd.DataFrame([{
                 "Investimento": p["codigo"],
+                "Aplicações": p["aplicacoes_count"],
                 "Produto": p["produto"],
                 "Indexador": p["indexador"],
                 "Aplicado líquido": float(p["custo_posicao_brl"]),
@@ -294,10 +333,10 @@ def render_carteira() -> None:
                 "Resultado": float(p["resultado_nao_realizado_brl"]),
                 "Rentabilidade": float(p["rentabilidade_pct"]),
                 "Vencimento": p["data_vencimento"] or "—",
-            } for p in rf_positions]).style.format({
+            } for p in grouped_rf_positions]).style.format({
                 "Aplicado líquido": "R$ {:,.2f}",
                 "Saldo líquido atual": "R$ {:,.2f}",
                 "Resultado": "R$ {:,.2f}",
                 "Rentabilidade": "{:,.2f}%",
             }), use_container_width=True, hide_index=True)
-            st.caption("Os saldos de renda fixa são os valores líquidos informados manualmente no módulo Renda fixa.")
+            st.caption("Aplicações no mesmo título são agrupadas nesta tabela; o cálculo de cada aplicação continua usando sua própria data e seus próprios fluxos.")

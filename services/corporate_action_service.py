@@ -234,7 +234,7 @@ def sync_global_corporate_actions() -> dict[str, int]:
                 f"{base_url}/api/v2/stocks/dividends",
                 params={"symbols": symbols, "startDate": start,
                         "endDate": (date.today() + timedelta(days=365)).isoformat(), "sortOrder": "asc"},
-                headers={"Authorization": f"Bearer {brapi_key}"} if brapi_key else {}, timeout=timeout, verify=False
+                headers={"Authorization": f"Bearer {brapi_key}"} if brapi_key else {}, timeout=timeout,
             )
             response.raise_for_status()
             payload = response.json()
@@ -267,7 +267,7 @@ def sync_global_corporate_actions() -> dict[str, int]:
                 response = requests.get(
                     f"{os.getenv('BUSINESSQUANT_BASE_URL', 'https://data.businessquant.com').rstrip('/')}/corporate_actions",
                     params={"ticker": symbols, "action": "split,dividend", "period": "max", "limit": "10000",
-                            "page": str(page), "api_key": bq_key}, timeout=timeout, verify=False
+                            "page": str(page), "api_key": bq_key}, timeout=timeout,
                 )
                 if response.status_code >= 400:
                     raise RuntimeError(f"HTTP {response.status_code}")

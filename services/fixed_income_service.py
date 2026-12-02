@@ -1,30 +1,24 @@
-import csv
-import io
-import unicodedata
-from datetime import date, datetime, timedelta
+from bisect import bisect_right
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+import re
+import unicodedata
 
 from sqlalchemy import select
 
 from config.database import get_session
-from database.fixed_income_models import (
-    RendaFixa, RendaFixaIndicador, RendaFixaMovimentacao,
-    TesouroDiretoPreco,
+from database.fixed_income_models import RendaFixa, RendaFixaMovimentacao
+from services.brapi_fixed_income import (
+    MacroObservation, TreasuryQuote, fetch_macro_series, list_treasury_quotes,
 )
-from database.models import Usuario
 from services.cash_service import rebuild_cash_ledger
 
 ZERO = Decimal("0")
 PRODUCTS = ("CDB", "LCI", "LCA", "CRI", "CRA", "Debênture", "Tesouro Direto", "Outro")
 INDEXERS = ("% do CDI", "CDI+", "SELIC", "IPCA", "IPCA+", "Pré-fixado", "Outro")
 MOVEMENT_TYPES = ("APLICACAO", "RESGATE", "JUROS", "AMORTIZACAO", "IMPOSTO")
-INDICATORS = ("SELIC", "CDI", "IPCA")
 EXEMPT_PRODUCTS = {"LCI", "LCA", "CRI", "CRA"}
-
-
-def _require_admin(db, usuario_id: int) -> None:
-    if not db.scalar(select(Usuario.id).where(Usuario.id == usuario_id, Usuario.ativo.is_(True), Usuario.eh_admin.is_(True))):
-        raise PermissionError("Apenas um usuário administrador pode alterar os indicadores globais e os preços do Tesouro Direto.")
+IPCA_ESTIMATE_MONTHLY_PERCENT = Decimal("0.3")
 
 
 def _d(value) -> Decimal:
@@ -42,148 +36,6 @@ def _number(value, label="Valor", *, allow_zero=False) -> Decimal:
     return number
 
 
-def _normalized(value: str) -> str:
-    return "".join(ch for ch in unicodedata.normalize("NFKD", value.casefold()) if not unicodedata.combining(ch)).strip()
-
-
-def _parse_brazilian_number(value: str) -> Decimal:
-    raw = value.replace("R$", "").replace("\xa0", "").replace(" ", "").strip()
-    if "," in raw:
-        raw = raw.replace(".", "").replace(",", ".")
-    return Decimal(raw)
-
-
-def parse_treasury_csv(contents: bytes) -> list[dict]:
-    """Parse Tesouro Direto's semicolon CSV (UTF-8 or Windows-1252)."""
-    try:
-        source = contents.decode("utf-8-sig")
-        #if "�" in source:
-        #    raise UnicodeError("invalid UTF-8 replacement character")
-    except UnicodeError:
-        source = contents.decode("cp1252")
-    reader = csv.DictReader(io.StringIO(source), delimiter=";")
-    if not reader.fieldnames:
-        raise ValueError("O CSV não contém cabeçalho.")
-    fields = {_normalized(field): field for field in reader.fieldnames if field}
-    required = {
-        "t�tulo": "titulo",
-        "rendimento anual do t�tulo": "yield",
-        "pre�o unit�rio de resgate": "price",
-        "vencimento do t�tulo": "maturity",
-    }
-    missing = [label for normalized, label in required.items() if normalized not in fields]
-    if missing:
-        raise ValueError("Colunas não encontradas no CSV: " + ", ".join(missing))
-    result = []
-    for row in reader:
-        title = (row.get(fields["t�tulo"]) or "").strip()
-        if not title:
-            continue
-        price = _parse_brazilian_number(row.get(fields["pre�o unit�rio de resgate"]) or "")
-        maturity_text = (row.get(fields["vencimento do t�tulo"]) or "").strip()
-        maturity = datetime.strptime(maturity_text, "%d/%m/%Y").date() if maturity_text else None
-        if price <= ZERO:
-            raise ValueError(f"Preço de resgate inválido para {title}.")
-        result.append({
-            "titulo": title,
-            "rendimento_anual": (row.get(fields["rendimento anual do t�tulo"]) or "").strip() or None,
-            "preco_resgate": price,
-            "vencimento": maturity,
-        })
-    if not result:
-        raise ValueError("O CSV não possui linhas de títulos válidas.")
-    return result
-
-
-def import_treasury_csv(usuario_id: int, contents: bytes) -> tuple[bool, str]:
-    try:
-        rows = parse_treasury_csv(contents)
-        with get_session() as db:
-            _require_admin(db, usuario_id)
-            now = datetime.now()
-            for row in rows:
-                db.add(TesouroDiretoPreco(
-                    titulo=row["titulo"], rendimento_anual=row["rendimento_anual"],
-                    preco_resgate=row["preco_resgate"], vencimento=row["vencimento"],
-                    importado_em=now,
-                ))
-            db.commit()
-        return True, f"{len(rows)} título(s) importado(s) para marcação a mercado."
-    except Exception as exc:
-        return False, str(exc)
-
-
-def list_treasury_prices(usuario_id: int | None = None) -> list[TesouroDiretoPreco]:
-    with get_session() as db:
-        rows = db.scalars(select(TesouroDiretoPreco).order_by(
-            TesouroDiretoPreco.titulo, TesouroDiretoPreco.importado_em.desc(), TesouroDiretoPreco.id.desc()
-        )).all()
-    if not rows:
-        return []
-    latest_import = max(row.importado_em for row in rows)
-    latest: dict[str, TesouroDiretoPreco] = {}
-    for row in rows:
-        if row.importado_em == latest_import:
-            latest.setdefault(row.titulo, row)
-    return list(latest.values())
-
-
-def list_indicator_periods(usuario_id: int | None = None) -> list[RendaFixaIndicador]:
-    with get_session() as db:
-        return list(db.scalars(select(RendaFixaIndicador).order_by(
-            RendaFixaIndicador.indicador, RendaFixaIndicador.data_inicio
-        )).all())
-
-
-def create_indicator_period(usuario_id: int, *, indicador: str, data_inicio: date, data_fim: date, percentual) -> tuple[bool, str]:
-    try:
-        if indicador not in INDICATORS:
-            raise ValueError("Indicador inválido.")
-        if data_fim < data_inicio:
-            raise ValueError("O fim do período não pode ser anterior ao início.")
-        try:
-            rate = Decimal(str(percentual))
-        except (InvalidOperation, ValueError, TypeError):
-            raise ValueError("Percentual inválido.")
-        if not rate.is_finite():
-            raise ValueError("Percentual inválido.")
-        if rate <= Decimal("-100"):
-            raise ValueError("O indicador precisa ser maior que -100%.")
-        if indicador in {"CDI", "SELIC"} and rate < ZERO:
-            raise ValueError("CDI e SELIC não podem ser negativos.")
-        with get_session() as db:
-            _require_admin(db, usuario_id)
-            overlaps = db.scalars(select(RendaFixaIndicador).where(
-                RendaFixaIndicador.indicador == indicador,
-                RendaFixaIndicador.data_inicio <= data_fim,
-                RendaFixaIndicador.data_fim >= data_inicio,
-            )).all()
-            if overlaps:
-                return False, "O período se sobrepõe a outro registro global deste indicador."
-            db.add(RendaFixaIndicador(
-                indicador=indicador, data_inicio=data_inicio,
-                data_fim=data_fim, percentual=rate,
-            ))
-            db.commit()
-        return True, "Período global do indicador cadastrado."
-    except Exception as exc:
-        return False, str(exc)
-
-
-def delete_indicator_period(usuario_id: int, indicator_id: int) -> tuple[bool, str]:
-    try:
-        with get_session() as db:
-            _require_admin(db, usuario_id)
-            row = db.scalar(select(RendaFixaIndicador).where(RendaFixaIndicador.id == indicator_id))
-            if row is None:
-                return False, "Período não encontrado."
-            db.delete(row)
-            db.commit()
-        return True, "Período global do indicador excluído."
-    except Exception as exc:
-        return False, str(exc)
-
-
 def _calendar_days(start: date, end: date) -> int:
     return max((end - start).days, 0)
 
@@ -198,72 +50,85 @@ def _business_days(start: date, end: date) -> int:
     return days
 
 
-def _indicator_factor(indicator: str, start: date, end: date, records: list[RendaFixaIndicador]) -> Decimal:
+def _daily_macro_factor(
+    observations: list[MacroObservation], start: date, end: date, multiplier: Decimal = Decimal("1")
+) -> Decimal:
     if end <= start:
         return Decimal("1")
-    cursor = start + timedelta(days=1)
-    relevant = sorted((r for r in records if r.indicador == indicator and r.data_fim >= cursor and r.data_inicio <= end), key=lambda r: r.data_inicio)
+    points = sorted(observations, key=lambda point: point.date)
+    point_dates = [point.date for point in points]
+    if not points:
+        raise ValueError("A BRAPI não retornou observações suficientes de SELIC/CDI para o período.")
     factor = Decimal("1")
-    for row in relevant:
-        overlap_start = max(cursor, row.data_inicio)
-        overlap_end = min(end, row.data_fim)
-        if overlap_end < overlap_start:
-            continue
-        if row.data_inicio > cursor:
-            raise ValueError(f"Há lacuna de {indicator} entre {cursor:%d/%m/%Y} e {row.data_inicio:%d/%m/%Y}.")
-        if indicator in {"CDI", "SELIC"}:
-            days = _business_days(overlap_start - timedelta(days=1), overlap_end)
-            if days:
-                factor *= (Decimal("1") + _d(row.percentual) / Decimal("100")) ** (Decimal(days) / Decimal("252"))
-        else:
-            full_days = Decimal(max((row.data_fim - row.data_inicio).days + 1, 1))
-            covered_start = max(overlap_start, row.data_inicio)
-            covered_end = min(overlap_end, row.data_fim)
-            covered_days = Decimal(max((covered_end - covered_start).days + 1, 0))
-            if covered_days:
-                factor *= (Decimal("1") + _d(row.percentual) / Decimal("100")) ** (covered_days / full_days)
-        cursor = overlap_end + timedelta(days=1)
-        if cursor > end:
-            break
-    if cursor <= end:
-        raise ValueError(f"Não há cobertura de {indicator} até {end:%d/%m/%Y}.")
+    day = start + timedelta(days=1)
+    while day <= end:
+        if day.weekday() < 5:
+            index = bisect_right(point_dates, day) - 1
+            if index < 0:
+                raise ValueError(f"Não há observação de SELIC/CDI anterior a {day:%d/%m/%Y}.")
+            annual_rate = points[index].value * multiplier
+            if annual_rate <= Decimal("-100"):
+                raise ValueError("Taxa macroeconômica inválida recebida da BRAPI.")
+            factor *= (Decimal("1") + annual_rate / Decimal("100")) ** (Decimal("1") / Decimal("252"))
+        day += timedelta(days=1)
     return factor
 
 
-def return_factor(record: RendaFixa, start: date, end: date, indicators: list[RendaFixaIndicador]) -> Decimal:
-    """Accrue benchmark-backed instruments using periods entered by the user."""
+def _monthly_ipca_factor(observations: list[MacroObservation], start: date, end: date) -> tuple[Decimal, bool]:
     if end <= start:
-        return Decimal("1")
+        return Decimal("1"), False
+    rates = {(point.date.year, point.date.month): point.value for point in observations}
+    first_day = start + timedelta(days=1)
+    month = first_day.replace(day=1)
+    factor = Decimal("1")
+    estimated = False
+    while month <= end:
+        if month.month == 12:
+            next_month = date(month.year + 1, 1, 1)
+        else:
+            next_month = date(month.year, month.month + 1, 1)
+        last_day = next_month - timedelta(days=1)
+        covered_start = max(first_day, month)
+        covered_end = min(end, last_day)
+        rate = rates.get((month.year, month.month))
+        if rate is None:
+            rate = IPCA_ESTIMATE_MONTHLY_PERCENT
+            estimated = True
+        if rate <= Decimal("-100"):
+            raise ValueError("IPCA inválido recebido da BRAPI.")
+        covered_days = Decimal((covered_end - covered_start).days + 1)
+        full_month_days = Decimal((last_day - month).days + 1)
+        factor *= (Decimal("1") + rate / Decimal("100")) ** (covered_days / full_month_days)
+        month = next_month
+    return factor, estimated
+
+
+def return_factor(
+    record: RendaFixa, start: date, end: date, indicators: dict[str, list[MacroObservation]]
+) -> tuple[Decimal, bool]:
+    """Accrue each application against BRAPI history; missing monthly IPCA uses 0.3%."""
+    if end <= start:
+        return Decimal("1"), False
     indexer = record.indexador
     rate = _d(record.taxa_percentual)
     days = Decimal(_calendar_days(start, end))
     if indexer in {"Pré-fixado", "Outro"}:
-        return (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365"))
+        return (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365")), False
     if indexer == "% do CDI":
-        relevant = [r for r in indicators if r.indicador == "CDI"]
-        # Scale each CDI annual rate by the title's CDI percentage.
-        rows = [
-            RendaFixaIndicador(
-                indicador="CDI", data_inicio=r.data_inicio, data_fim=r.data_fim,
-                percentual=_d(r.percentual) * (rate / Decimal("100")),
-            ) for r in relevant
-        ]
-        return _indicator_factor("CDI", start, end, rows)
+        return _daily_macro_factor(indicators.get("cdi", []), start, end, rate / Decimal("100")), False
     if indexer == "CDI+":
-        return _indicator_factor("CDI", start, end, indicators) * ((Decimal("1") + rate / Decimal("100")) ** (Decimal(_business_days(start, end)) / Decimal("252")))
+        cdi = _daily_macro_factor(indicators.get("cdi", []), start, end)
+        spread = (Decimal("1") + rate / Decimal("100")) ** (Decimal(_business_days(start, end)) / Decimal("252"))
+        return cdi * spread, False
     if indexer == "SELIC":
         multiplier = rate / Decimal("100") if rate > ZERO else Decimal("1")
-        rows = [
-            RendaFixaIndicador(
-                indicador="SELIC", data_inicio=r.data_inicio, data_fim=r.data_fim,
-                percentual=_d(r.percentual) * multiplier,
-            ) for r in indicators if r.indicador == "SELIC"
-        ]
-        return _indicator_factor("SELIC", start, end, rows)
+        return _daily_macro_factor(indicators.get("selic", []), start, end, multiplier), False
     if indexer == "IPCA":
-        return _indicator_factor("IPCA", start, end, indicators)
+        return _monthly_ipca_factor(indicators.get("ipca", []), start, end)
     if indexer == "IPCA+":
-        return _indicator_factor("IPCA", start, end, indicators) * ((Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365")))
+        ipca, estimated = _monthly_ipca_factor(indicators.get("ipca", []), start, end)
+        spread = (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365"))
+        return ipca * spread, estimated
     raise ValueError(f"O indexador {indexer} ainda não possui fórmula de cálculo definida.")
 
 
@@ -352,7 +217,30 @@ def _estimated_tax_on_position(record: RendaFixa, movements: list[RendaFixaMovim
     return gain * rate, rate
 
 
-def _calculate_one(record: RendaFixa, movements: list[RendaFixaMovimentacao], indicators: list[RendaFixaIndicador], prices: dict[str, TesouroDiretoPreco], as_of: date) -> dict:
+def _normalized_title(value: str | None) -> str:
+    value = unicodedata.normalize("NFKD", (value or "").casefold())
+    return re.sub(r"[^a-z0-9]", "", "".join(ch for ch in value if not unicodedata.combining(ch)))
+
+
+def _treasury_quote_for_record(record: RendaFixa, quotes: dict[str, TreasuryQuote]) -> TreasuryQuote | None:
+    if record.tesouro_symbol and record.tesouro_symbol in quotes:
+        return quotes[record.tesouro_symbol]
+    legacy_title = _normalized_title(record.tesouro_titulo)
+    for quote in quotes.values():
+        if legacy_title and legacy_title == _normalized_title(quote.titulo):
+            return quote
+    # Older CSV imports used a title label rather than BRAPI's stable symbol.
+    candidates = [quote for quote in quotes.values() if record.data_vencimento and quote.maturity_date == record.data_vencimento]
+    for quote in candidates:
+        if _normalized_title(quote.bond_type) in legacy_title or legacy_title in _normalized_title(quote.bond_type):
+            return quote
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _calculate_one(
+    record: RendaFixa, movements: list[RendaFixaMovimentacao],
+    indicators: dict[str, list[MacroObservation]], prices: dict[str, TreasuryQuote], as_of: date,
+) -> dict:
     movements = [m for m in movements if m.data_movimentacao <= as_of]
     units = _current_units(movements)
     applications = sum((_d(m.valor) for m in movements if m.tipo == "APLICACAO"), ZERO)
@@ -372,30 +260,39 @@ def _calculate_one(record: RendaFixa, movements: list[RendaFixaMovimentacao], in
             "resultado_fluxos_liquidos": cash_receipts - taxes_paid,
             "resultado_realizado_brl": _realized_result(movements),
             "preco_unitario_atual": ZERO, "data_cotacao": as_of,
-            "faltam_indicadores": False,
+            "faltam_indicadores": False, "ipca_estimado": False,
         }
     quote_date = None
     quote_price = None
+    treasury_quote = None
     if record.produto == "Tesouro Direto":
-        quote = prices.get(record.tesouro_titulo or "")
-        if quote is None:
+        treasury_quote = _treasury_quote_for_record(record, prices)
+        market_unit_price = (treasury_quote.sell_price or treasury_quote.base_price) if treasury_quote else None
+        if market_unit_price is None:
             gross_value = None
         else:
-            gross_value = units * _d(quote.preco_resgate)
-            quote_date = quote.importado_em.date()
-            quote_price = _d(quote.preco_resgate)
+            gross_value = units * market_unit_price
+            quote_date = treasury_quote.base_date
+            quote_price = market_unit_price
     else:
         gross_value = ZERO
+        ipca_estimated = False
         for movement in movements:
             if movement.tipo == "APLICACAO":
                 amount = _d(movement.valor)
-                gross_value += amount * return_factor(record, movement.data_movimentacao, as_of, indicators)
+                factor, estimated = return_factor(record, movement.data_movimentacao, as_of, indicators)
+                ipca_estimated = ipca_estimated or estimated
+                gross_value += amount * factor
             elif movement.tipo in {"RESGATE", "JUROS", "AMORTIZACAO"}:
                 amount = _d(movement.valor)
-                gross_value -= amount * return_factor(record, movement.data_movimentacao, as_of, indicators)
+                factor, estimated = return_factor(record, movement.data_movimentacao, as_of, indicators)
+                ipca_estimated = ipca_estimated or estimated
+                gross_value -= amount * factor
         gross_value = max(gross_value, ZERO)
         quote_price = gross_value / units if units > ZERO else ZERO
         quote_date = as_of
+    if record.produto == "Tesouro Direto":
+        ipca_estimated = False
     if gross_value is None:
         net_value = None
         estimated_tax = None
@@ -417,6 +314,9 @@ def _calculate_one(record: RendaFixa, movements: list[RendaFixaMovimentacao], in
         "resultado_realizado_brl": _realized_result(movements),
         "preco_unitario_atual": quote_price, "data_cotacao": quote_date,
         "faltam_indicadores": gross_value is None and record.produto != "Tesouro Direto",
+        "ipca_estimado": ipca_estimated,
+        "tesouro_symbol_calculado": treasury_quote.symbol if treasury_quote else record.tesouro_symbol,
+        "tesouro_titulo_calculado": treasury_quote.titulo if treasury_quote else record.tesouro_titulo,
     }
 
 
@@ -429,39 +329,59 @@ def list_fixed_income(usuario_id: int, as_of: date | None = None) -> list[dict]:
         movements = db.scalars(select(RendaFixaMovimentacao).where(
             RendaFixaMovimentacao.usuario_id == usuario_id,
         ).order_by(RendaFixaMovimentacao.data_movimentacao, RendaFixaMovimentacao.id)).all()
-        indicators = db.scalars(select(RendaFixaIndicador).order_by(
-            RendaFixaIndicador.indicador, RendaFixaIndicador.data_inicio
-        )).all()
-        quotes = db.scalars(select(TesouroDiretoPreco).where(
-            TesouroDiretoPreco.importado_em < datetime.combine(as_of + timedelta(days=1), datetime.min.time()),
-        ).order_by(TesouroDiretoPreco.importado_em.desc(), TesouroDiretoPreco.id.desc())).all()
-        latest_batch = max((quote.importado_em for quote in quotes), default=None)
-        latest_quotes: dict[str, TesouroDiretoPreco] = {}
-        for quote in quotes:
-            if latest_batch is not None and quote.importado_em == latest_batch:
-                latest_quotes.setdefault(quote.titulo, quote)
         movement_map: dict[int, list[RendaFixaMovimentacao]] = {}
         for movement in movements:
             movement_map.setdefault(int(movement.renda_fixa_id), []).append(movement)
-        result = []
-        for record in records:
-            try:
-                result.append(_calculate_one(record, movement_map.get(int(record.id), []), indicators, latest_quotes, as_of))
-            except ValueError as exc:
-                result.append({
-                    "registro": record, "movimentacoes": movement_map.get(int(record.id), []),
-                    "quantidade": _current_units(movement_map.get(int(record.id), [])),
-                    "preco_medio": _average_unit_cost(movement_map.get(int(record.id), [])),
-                    "custo_posicao_brl": ZERO, "valor_bruto_brl": None,
-                    "imposto_estimado_brl": None, "aliquota_ir": None,
-                    "valor_mercado_brl": None, "resultado_nao_realizado_brl": None,
-                    "aplicacoes": ZERO, "recebimentos": ZERO,
-                    "impostos_pagos": ZERO, "resultado_fluxos_liquidos": ZERO,
-                    "resultado_realizado_brl": _realized_result(movement_map.get(int(record.id), [])),
-                    "preco_unitario_atual": None, "data_cotacao": None,
-                    "faltam_indicadores": True, "calculation_error": str(exc),
-                })
-        return result
+
+    indexed_records = [record for record in records if record.indexador in {"% do CDI", "CDI+", "SELIC", "IPCA", "IPCA+"}]
+    symbols = set()
+    if any(record.indexador in {"% do CDI", "CDI+"} for record in indexed_records):
+        symbols.add("cdi")
+    if any(record.indexador == "SELIC" for record in indexed_records):
+        symbols.add("selic")
+    if any(record.indexador in {"IPCA", "IPCA+"} for record in indexed_records):
+        symbols.add("ipca")
+    macro_data: dict[str, list[MacroObservation]] = {}
+    macro_error = None
+    if symbols:
+        earliest = min(record.data_aplicacao for record in indexed_records) - timedelta(days=30)
+        try:
+            macro_data = fetch_macro_series(symbols, earliest, as_of)
+        except Exception as exc:
+            macro_error = f"Não foi possível consultar SELIC/CDI/IPCA na BRAPI: {exc}"
+
+    treasury_error = None
+    treasury_quotes: dict[str, TreasuryQuote] = {}
+    if any(record.produto == "Tesouro Direto" for record in records):
+        try:
+            treasury_quotes = {quote.symbol: quote for quote in list_treasury_quotes()}
+        except Exception as exc:
+            treasury_error = f"Não foi possível consultar preços do Tesouro Direto na BRAPI: {exc}"
+
+    result = []
+    for record in records:
+        record_movements = movement_map.get(int(record.id), [])
+        error = treasury_error if record.produto == "Tesouro Direto" else macro_error if record in indexed_records else None
+        try:
+            if error:
+                raise ValueError(error)
+            result.append(_calculate_one(record, record_movements, macro_data, treasury_quotes, as_of))
+        except Exception as exc:
+            result.append({
+                "registro": record, "movimentacoes": record_movements,
+                "quantidade": _current_units(record_movements),
+                "preco_medio": _average_unit_cost(record_movements),
+                "custo_posicao_brl": ZERO, "valor_bruto_brl": None,
+                "imposto_estimado_brl": None, "aliquota_ir": None,
+                "valor_mercado_brl": None, "resultado_nao_realizado_brl": None,
+                "aplicacoes": ZERO, "recebimentos": ZERO,
+                "impostos_pagos": ZERO, "resultado_fluxos_liquidos": ZERO,
+                "resultado_realizado_brl": _realized_result(record_movements),
+                "preco_unitario_atual": None, "data_cotacao": None,
+                "faltam_indicadores": record.produto != "Tesouro Direto",
+                "ipca_estimado": False, "calculation_error": str(exc),
+            })
+    return result
 
 
 def create_fixed_income(
@@ -469,6 +389,7 @@ def create_fixed_income(
     indexador: str, taxa_percentual, data_aplicacao: date, data_vencimento: date | None,
     liquidez: str, quantidade, preco_unitario, observacao: str | None = None,
     isento_ir: bool | None = None, tesouro_titulo: str | None = None,
+    tesouro_symbol: str | None = None,
 ) -> tuple[bool, str]:
     try:
         description = descricao.strip()
@@ -486,20 +407,12 @@ def create_fixed_income(
         rate = None if taxa_percentual in (None, "") else _number(taxa_percentual, "Taxa", allow_zero=True)
         if indexador in {"% do CDI", "Pré-fixado", "Outro"} and (rate is None or rate <= ZERO):
             raise ValueError(f"Informe uma taxa positiva para o indexador {indexador}.")
-        if produto == "Tesouro Direto" and not (tesouro_titulo or "").strip():
-            raise ValueError("Selecione o título do Tesouro Direto no catálogo importado.")
-        if produto == "Tesouro Direto" and indexador == "Outro":
-            raise ValueError("Selecione o indexador indicado no arquivo importado.")
+        if produto == "Tesouro Direto" and not (tesouro_symbol or "").strip():
+            raise ValueError("Selecione um título válido no catálogo atual da BRAPI.")
         if produto == "Debênture" and isento_ir is None:
             raise ValueError("Informe se a debênture é isenta de IR.")
         exempt = produto in EXEMPT_PRODUCTS or (produto == "Debênture" and bool(isento_ir))
         with get_session() as db:
-            if produto == "Tesouro Direto":
-                quote = db.scalar(select(TesouroDiretoPreco).where(
-                    TesouroDiretoPreco.titulo == tesouro_titulo.strip(),
-                ).order_by(TesouroDiretoPreco.importado_em.desc(), TesouroDiretoPreco.id.desc()))
-                if quote is None:
-                    raise ValueError("O título não existe no último arquivo importado. Importe o CSV antes de cadastrar a aplicação.")
             record = RendaFixa(
                 usuario_id=usuario_id, descricao=description, produto=produto,
                 emissor=emissor.strip() if emissor and emissor.strip() else None,
@@ -507,6 +420,7 @@ def create_fixed_income(
                 data_aplicacao=data_aplicacao, data_vencimento=data_vencimento,
                 liquidez=liquidez, isento_ir=exempt,
                 tesouro_titulo=tesouro_titulo.strip() if produto == "Tesouro Direto" else None,
+                tesouro_symbol=tesouro_symbol.strip() if produto == "Tesouro Direto" else None,
                 valor_atual_liquido=amount,
                 observacao=observacao.strip() if observacao and observacao.strip() else None,
             )

@@ -76,7 +76,6 @@ def render_login() -> None:
             st.session_state.authenticated = True
             st.session_state.user_id = user.id
             st.session_state.user_name = user.nome
-            st.session_state.is_admin = user.eh_admin
             st.session_state.view = "home"
             st.rerun()
         else:

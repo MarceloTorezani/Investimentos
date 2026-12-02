@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -11,7 +11,7 @@ from database.corporate_action_models import CorporateAction
 from database.investment_models import Operacao
 from database.proventos_models import Provento
 from database.snapshot_models import PortfolioSnapshot, PortfolioSnapshotItem
-from database.fixed_income_models import PortfolioSnapshotRendaFixaItem, RendaFixaMovimentacao
+from database.fixed_income_models import PortfolioSnapshotRendaFixaItem, RendaFixa, RendaFixaMovimentacao
 from services.cash_service import SYSTEM_ORIGINS
 from services.fixed_income_service import _realized_result
 from services.corporate_action_math import apply_corporate_action, ordered_history
@@ -367,3 +367,104 @@ def recalculate_snapshots(usuario_id: int) -> dict[str, object]:
         db.commit()
 
     return {"atualizados": updated, "ignorados": skipped}
+
+
+def refresh_indexed_fixed_income_snapshots(usuario_id: int) -> dict[str, object]:
+    """Refresh saved indexed-bond values after BRAPI publishes official observations.
+
+    The underlying macro series are fetched from BRAPI and are not persisted.
+    Treasury Direct values remain as captured because this routine refreshes
+    benchmark-accrued products only.
+    """
+    from services.brapi_fixed_income import fetch_macro_series
+    from services.fixed_income_service import _calculate_one
+
+    with get_session() as db:
+        snapshots = db.scalars(select(PortfolioSnapshot).where(
+            PortfolioSnapshot.usuario_id == usuario_id,
+        ).order_by(PortfolioSnapshot.data_snapshot.asc())).all()
+        records = db.scalars(select(RendaFixa).where(
+            RendaFixa.usuario_id == usuario_id,
+        ).order_by(RendaFixa.data_aplicacao, RendaFixa.id)).all()
+        movements = db.scalars(select(RendaFixaMovimentacao).where(
+            RendaFixaMovimentacao.usuario_id == usuario_id,
+        ).order_by(RendaFixaMovimentacao.data_movimentacao, RendaFixaMovimentacao.id)).all()
+        snapshot_items = db.scalars(select(PortfolioSnapshotRendaFixaItem).where(
+            PortfolioSnapshotRendaFixaItem.usuario_id == usuario_id,
+        )).all()
+        snapshot_refs = [(int(row.id), row.data_snapshot) for row in snapshots]
+        item_refs = {
+            (int(row.snapshot_id), int(row.renda_fixa_id)): {
+                "id": int(row.id), "market": _d(row.valor_mercado_brl),
+                "cost": _d(row.custo_posicao_brl), "tax": _d(row.imposto_estimado_brl),
+                "price": _d(row.preco_unitario) if row.preco_unitario is not None else None,
+            } for row in snapshot_items
+        }
+
+    indexed_records = [record for record in records if record.produto != "Tesouro Direto" and record.indexador in {"% do CDI", "CDI+", "SELIC", "IPCA", "IPCA+"}]
+    if not snapshot_refs or not indexed_records:
+        return {"atualizados": 0, "erro": None}
+    symbols = set()
+    if any(record.indexador in {"% do CDI", "CDI+"} for record in indexed_records):
+        symbols.add("cdi")
+    if any(record.indexador == "SELIC" for record in indexed_records):
+        symbols.add("selic")
+    if any(record.indexador in {"IPCA", "IPCA+"} for record in indexed_records):
+        symbols.add("ipca")
+    earliest = min(record.data_aplicacao for record in indexed_records) - timedelta(days=30)
+    try:
+        macro_data = fetch_macro_series(symbols, earliest, _now_sp().date())
+    except Exception as exc:
+        return {"atualizados": 0, "erro": str(exc)}
+
+    movements_by_record: dict[int, list[RendaFixaMovimentacao]] = {}
+    for movement in movements:
+        movements_by_record.setdefault(int(movement.renda_fixa_id), []).append(movement)
+    record_by_id = {int(record.id): record for record in indexed_records}
+    items_by_snapshot: dict[int, list[tuple[int, dict]]] = {}
+    for (snapshot_id, record_id), old in item_refs.items():
+        items_by_snapshot.setdefault(snapshot_id, []).append((record_id, old))
+    changed = []
+    for snapshot_id, snapshot_date in snapshot_refs:
+        for record_id, old in items_by_snapshot.get(snapshot_id, []):
+            if record_id not in record_by_id:
+                continue
+            record = record_by_id[record_id]
+            calculated = _calculate_one(
+                record, movements_by_record.get(record_id, []), macro_data, {}, snapshot_date
+            )
+            market_value = calculated.get("valor_mercado_brl")
+            if market_value is None or calculated.get("calculation_error"):
+                continue
+            market_value = _d(market_value)
+            tax_value = _d(calculated.get("imposto_estimado_brl"))
+            unit_price = _d(calculated.get("preco_unitario_atual")) if calculated.get("preco_unitario_atual") is not None else None
+            if market_value != old["market"] or tax_value != old["tax"] or unit_price != old["price"]:
+                changed.append({
+                    "snapshot_id": snapshot_id, "item_id": old["id"],
+                    "market": market_value, "tax": tax_value, "price": unit_price,
+                    "delta": market_value - old["market"], "cost": old["cost"],
+                })
+
+    if not changed:
+        return {"atualizados": 0, "erro": None}
+    updated = 0
+    with get_session() as db:
+        for change in changed:
+            item = db.get(PortfolioSnapshotRendaFixaItem, change["item_id"])
+            snapshot = db.get(PortfolioSnapshot, change["snapshot_id"])
+            if item is None or snapshot is None:
+                continue
+            item.valor_mercado_brl = change["market"]
+            item.imposto_estimado_brl = change["tax"]
+            item.preco_unitario = change["price"]
+            item.resultado_nao_realizado_brl = change["market"] - change["cost"]
+            snapshot.patrimonio_brl = _d(snapshot.patrimonio_brl) + change["delta"]
+            snapshot.resultado_nao_realizado_brl = _d(snapshot.resultado_nao_realizado_brl) + change["delta"]
+            snapshot.resultado_total_brl = _d(snapshot.resultado_total_brl) + change["delta"]
+            purchases = _d(snapshot.total_compras_brl)
+            snapshot.rentabilidade_pct = snapshot.resultado_total_brl / purchases * Decimal("100") if purchases > ZERO else ZERO
+            snapshot.capturado_em = _now_sp()
+            updated += 1
+        db.commit()
+    return {"atualizados": updated, "erro": None}

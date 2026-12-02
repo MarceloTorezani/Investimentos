@@ -48,9 +48,7 @@ def _request(path: str, params: dict[str, str]) -> dict:
         params=params,
         headers=_headers(),
         timeout=BRAPI_TIMEOUT,
-        verify=False
     )
-
     if response.status_code == 401:
         raise RuntimeError("Token da BRAPI ausente ou inválido.")
     if response.status_code == 403:
