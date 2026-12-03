@@ -93,8 +93,6 @@ def _history_dataframe(snapshots) -> pd.DataFrame:
             "Resultado não realizado": float(s.resultado_nao_realizado_brl),
             "Resultado realizado": float(s.resultado_realizado_brl),
             "USD/BRL": float(s.usd_brl) if s.usd_brl is not None else None,
-            "Caixa BRL": float(s.saldo_caixa_brl) if s.saldo_caixa_brl is not None else None,
-            "Caixa USD": float(s.saldo_caixa_usd) if s.saldo_caixa_usd is not None else None,
         })
     return pd.DataFrame(rows)
 
@@ -125,8 +123,6 @@ def render_history(usuario_id: int) -> None:
                 "Resultado não realizado": "R$ {:,.2f}",
                 "Resultado realizado": "R$ {:,.2f}",
                 "USD/BRL": "{:,.4f}",
-                "Caixa BRL": "R$ {:,.2f}",
-                "Caixa USD": "US$ {:,.2f}",
             }, na_rep="—"),
         use_container_width=True,
         hide_index=True,
@@ -273,12 +269,10 @@ def render_carteira() -> None:
     c3.metric("Resultado total", _brl(total_result), delta=_brl(total_result))
     c4.metric("Rentabilidade", _pct(portfolio["rentabilidade_total_pct"]), delta=_pct(portfolio["rentabilidade_total_pct"]))
 
-    c5, c6, c7, c8, c9 = st.columns(5)
+    c5, c6, c7 = st.columns(3)
     c5.metric("Resultado realizado", _brl(portfolio["resultado_realizado_brl"]))
     c6.metric("Resultado não realizado", _brl(portfolio["resultado_nao_realizado_brl"]))
     c7.metric("USD/BRL", _num(portfolio["usd_brl"], 4) if portfolio["usd_brl"] else "-")
-    c8.metric("Caixa em BRL", _brl(portfolio["saldo_caixa_brl"]))
-    c9.metric("Caixa em USD", f"US$ {_num(portfolio['saldo_caixa_usd'])}")
 
     st.divider()
     tab_pos, tab_hist, tab_perf = st.tabs(["Posições", "Histórico", "Rentabilidade"])

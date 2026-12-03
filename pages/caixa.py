@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-from services.cash_service import cash_balances, list_cash_movements
+from services.cash_service import list_cash_movements, rebuild_user_cash_ledger
 
 
 def _fmt(value, currency="BRL"):
@@ -12,18 +12,22 @@ def _fmt(value, currency="BRL"):
 
 
 def render_caixa() -> None:
-    st.title("Caixa")
-    st.caption("Saldos e movimentações são gerados automaticamente por compras, aplicações, juros, amortizações, resgates, impostos e proventos.")
+    st.title("Fluxos de aporte e retirada")
+    st.caption(
+        "Esta tela mantém o extrato para auditoria. Cada compra ou aplicação é pareada "
+        "com um aporte; cada venda, provento ou recebimento é pareado com uma retirada. "
+        "Por essa convenção, o saldo de caixa é sempre zero e não representa dinheiro disponível."
+    )
     uid = int(st.session_state.user_id)
-    balances = cash_balances(uid)
-    left, right = st.columns(2)
-    left.metric("Saldo em BRL", _fmt(balances["BRL"]))
-    right.metric("Saldo em USD", _fmt(balances["USD"], "USD"))
 
-    st.subheader("Movimentações automáticas")
+    if st.button("Reprocessar fluxos", key="rebuild_user_cash_flows"):
+        rebuild_user_cash_ledger(uid)
+        st.success("Fluxos reconstruídos. O saldo modelado de caixa é zero.")
+
+    st.subheader("Extrato de fluxos")
     movements = list_cash_movements(uid)
     if not movements:
-        st.info("As movimentações aparecerão aqui quando forem registradas operações, recebimentos ou pagamentos de impostos.")
+        st.info("Os fluxos aparecerão aqui quando houver compras, vendas, aplicações ou recebimentos.")
         return
 
     rows = [{
@@ -35,4 +39,4 @@ def render_caixa() -> None:
         "Descrição": item.descricao,
     } for item in movements]
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.caption("Se o caixa disponível na moeda da compra for insuficiente, o sistema registra automaticamente o aporte externo necessário.")
+    st.caption("O extrato registra os fluxos pareados, mas não acompanha saldo disponível nem dinheiro parado em caixa.")

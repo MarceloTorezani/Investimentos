@@ -199,7 +199,7 @@ def _render_applications(uid: int, treasury_prices) -> None:
                 amount = c2.number_input("Valor (R$)", min_value=0.01, value=10.0, step=1.0, format="%.2f")
             note = st.text_input("Observação (opcional)")
             if movement_type == "APLICACAO":
-                st.caption(f"Valor debitado do caixa: {_money(amount)}")
+                st.caption(f"Valor registrado como aplicação: {_money(amount)}")
             submit_movement = st.form_submit_button("Registrar movimentação", use_container_width=True)
         if submit_movement:
             ok, message = add_fixed_income_movement(
@@ -222,7 +222,7 @@ def _render_applications(uid: int, treasury_prices) -> None:
                 "Valor": float(m.valor), "Observação": m.observacao or "—",
             } for m in selected["movimentacoes"]]).style.format({"Preço unitário": "R$ {:,.4f}", "Valor": "R$ {:,.2f}"}), use_container_width=True, hide_index=True)
         with st.expander("Excluir investimento"):
-            st.warning("A exclusão remove as movimentações e recalcula o caixa. Investimentos registrados em snapshots salvos não podem ser excluídos.")
+            st.warning("A exclusão remove as movimentações e reconstrói os fluxos pareados. Investimentos registrados em snapshots salvos não podem ser excluídos.")
             with st.form(f"rf_delete_form_{record.id}"):
                 confirm = st.checkbox("Confirmo excluir este investimento e seu histórico.", key=f"rf_delete_confirm_{record.id}")
                 delete = st.form_submit_button("Excluir investimento")
@@ -279,7 +279,7 @@ def _render_brapi_data(prices, treasury_error: str | None) -> None:
 
 def render_renda_fixa() -> None:
     st.title("Renda fixa")
-    st.caption("As aplicações são calculadas pela quantidade, preço unitário e indexador; juros, amortizações e impostos entram no caixa e na rentabilidade.")
+    st.caption("As aplicações são calculadas pela quantidade, preço unitário e indexador; juros, amortizações e impostos entram nos fluxos e na rentabilidade. O sistema não mantém posição de caixa.")
     st.info("O valor líquido da carteira desconta o IR estimado sobre o ganho acumulado. Imposto efetivamente pago é registrado como movimentação separada. LCI, LCA, CRI e CRA são isentos; debêntures têm a opção de isenção cadastrada pelo usuário.")
     if st.button("Atualizar dados da BRAPI", key="btn_rf_refresh_brapi"):
         clear_fixed_income_api_cache()

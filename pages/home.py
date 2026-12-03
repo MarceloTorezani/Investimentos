@@ -28,12 +28,9 @@ def render_home() -> None:
     c2.metric("Custo das posições", brl(portfolio["total_custo_brl"]) if portfolio else "-")
     c3.metric("Resultado total", brl(portfolio["resultado_total_brl"]) if portfolio else "-")
     c4.metric("Rentabilidade", pct(portfolio["rentabilidade_total_pct"]) if portfolio else "-")
-    if portfolio:
-        st.caption(f"Caixa: {brl(portfolio['saldo_caixa_brl'])} | US$ {float(portfolio['saldo_caixa_usd']):,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-
     st.divider()
     st.subheader("Carteira")
-    st.info("O patrimônio inclui posições e caixa em BRL/USD, com cotações atuais disponíveis.")
+    st.info("O patrimônio considera as posições de renda variável e renda fixa avaliadas no período.")
 
     a, b, c = st.columns(3)
     with a:
