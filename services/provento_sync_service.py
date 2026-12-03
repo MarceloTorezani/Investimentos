@@ -104,7 +104,7 @@ class BrapiProventoProvider:
             events = []
             for result in results:
                 data = result.get("data") or result
-                events.extend(data.get("dividends") or [])
+                events.extend(data.get("cashDividends") or [])
                 dividends_data = data.get("dividendsData") or {}
                 events.extend(dividends_data.get("cashDividends") or [])
         return events or []
