@@ -63,18 +63,18 @@ def _require_admin(db, usuario_id: int) -> None:
 
 
 def _recalculate_affected_snapshots() -> int:
-    """Refresh historical snapshots for every user after a global event changes."""
-    from services.snapshot_service import recalculate_snapshots
+    """Rebuild monthly history for every user after a global event changes."""
+    from services.monthly_snapshot_rebuild_service import rebuild_monthly_snapshots
 
     with get_session() as db:
         user_ids = db.scalars(select(PortfolioSnapshot.usuario_id).distinct()).all()
     updated = 0
     for user_id in user_ids:
         try:
-            result = recalculate_snapshots(int(user_id))
-            updated += int(result.get("atualizados", 0))
-            for skipped in result.get("ignorados", []):
-                logger.warning("Snapshot do usuário %s não recalculado após evento global: %s", user_id, skipped)
+            result = rebuild_monthly_snapshots(int(user_id))
+            updated += int(result.get("atualizados", 0)) + int(result.get("criados", 0))
+            for message in result.get("erros", []) + result.get("ignorados", []):
+                logger.warning("Snapshot do usuário %s não reconstruído após evento global: %s", user_id, message)
         except Exception:
             logger.exception("Falha ao recalcular snapshots após evento global para o usuário %s", user_id)
     return updated

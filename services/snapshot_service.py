@@ -139,7 +139,7 @@ def save_daily_snapshot(
     return True, f"Snapshot de {snapshot_date:%d/%m/%Y} salvo com sucesso."
 
 
-def list_snapshots(usuario_id: int, limit: int = 365) -> list[PortfolioSnapshot]:
+def list_snapshots(usuario_id: int, limit: int = 1200) -> list[PortfolioSnapshot]:
     with get_session() as db:
         rows = db.scalars(
             select(PortfolioSnapshot)
