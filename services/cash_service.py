@@ -9,7 +9,11 @@ from database.proventos_models import Provento, ReinvestimentoProvento
 from database.fixed_income_models import RendaFixaMovimentacao
 
 ZERO = Decimal("0")
-SYSTEM_ORIGINS = ("OPERACAO", "PROVENTO", "APORTE_COMPRA", "RENDA_FIXA", "APORTE_RF")
+SYSTEM_ORIGINS = (
+    "OPERACAO", "PROVENTO", "APORTE_COMPRA", "RETIRADA_VENDA",
+    "RETIRADA_PROVENTO", "RENDA_FIXA", "APORTE_RF", "RETIRADA_RF",
+    "APORTE_IMPOSTO",
+)
 REBUILD_ORIGINS = (*SYSTEM_ORIGINS, "REINVESTIMENTO")
 
 
@@ -18,7 +22,7 @@ def _d(value) -> Decimal:
 
 
 def rebuild_cash_ledger(db, usuario_id: int) -> dict[str, int]:
-    """Rebuild system movements and auto-fund every purchase shortfall chronologically."""
+    """Build paired contribution/withdrawal entries; modeled cash closes at zero."""
     db.flush()
     db.execute(delete(CashMovement).where(
         CashMovement.usuario_id == usuario_id,
@@ -39,8 +43,9 @@ def rebuild_cash_ledger(db, usuario_id: int) -> dict[str, int]:
         RendaFixaMovimentacao.usuario_id == usuario_id,
     )).all()
     events = []
-    # Date-only records have no intraday order; same-day sale proceeds and
-    # paid dividends are treated as available before same-day purchases.
+    # This is a return-flow ledger, not an available-cash account. Each
+    # investment is paired with its own contribution or withdrawal, so entries
+    # never roll forward to fund later purchases.
     events.extend((
         op.data_operacao, 0 if op.tipo == "VENDA" else 3, int(op.id), "OPERACAO", op
     ) for op in operations)
@@ -49,8 +54,7 @@ def rebuild_cash_ledger(db, usuario_id: int) -> dict[str, int]:
     events.extend((m.data_movimentacao, rf_priority.get(m.tipo, 3), int(m.id), "RENDA_FIXA", m) for m in renda_fixa)
     events.sort(key=lambda event: (event[0], event[1], event[2]))
 
-    balances = {"BRL": ZERO, "USD": ZERO}
-    counts = {"OPERACAO": 0, "PROVENTO": 0, "APORTE_COMPRA": 0, "RENDA_FIXA": 0, "APORTE_RF": 0}
+    counts = {origin: 0 for origin in SYSTEM_ORIGINS}
 
     def add_movement(*, day, tipo, moeda, valor, cambio, origem, origem_id, external, description):
         fx = Decimal("1") if moeda == "BRL" else cambio
@@ -70,21 +74,28 @@ def rebuild_cash_ledger(db, usuario_id: int) -> dict[str, int]:
             amount = _d(item.valor_total)
             fx = _d(item.cambio_brl) if item.cambio_brl is not None else None
             if item.tipo == "COMPRA":
-                shortfall = max(amount - balances.get(currency, ZERO), ZERO)
-                if shortfall > ZERO:
-                    add_movement(
-                        day=day, tipo="APORTE_COMPRA", moeda=currency, valor=shortfall,
-                        cambio=fx, origem="APORTE_COMPRA", origem_id=item_id, external=True,
-                        description=f"Aporte automático para compra #{item_id}",
-                    )
-                    balances[currency] = balances.get(currency, ZERO) + shortfall
+                add_movement(
+                    day=day, tipo="APORTE", moeda=currency, valor=amount,
+                    cambio=fx, origem="APORTE_COMPRA", origem_id=item_id, external=True,
+                    description=f"Aporte integral para compra #{item_id}",
+                )
                 amount = -amount
-            add_movement(
-                day=day, tipo=item.tipo, moeda=currency, valor=amount, cambio=fx,
-                origem="OPERACAO", origem_id=item_id, external=False,
-                description=f"{item.tipo.title()} do ativo #{item.ativo_id}",
-            )
-            balances[currency] = balances.get(currency, ZERO) + amount
+                add_movement(
+                    day=day, tipo=item.tipo, moeda=currency, valor=amount, cambio=fx,
+                    origem="OPERACAO", origem_id=item_id, external=False,
+                    description=f"Compra do ativo #{item.ativo_id}",
+                )
+            else:
+                add_movement(
+                    day=day, tipo=item.tipo, moeda=currency, valor=amount, cambio=fx,
+                    origem="OPERACAO", origem_id=item_id, external=False,
+                    description=f"Venda do ativo #{item.ativo_id}",
+                )
+                add_movement(
+                    day=day, tipo="RETIRADA", moeda=currency, valor=-amount,
+                    cambio=fx, origem="RETIRADA_VENDA", origem_id=item_id, external=True,
+                    description=f"Retirada integral da venda #{item_id}",
+                )
         elif event_type == "PROVENTO":
             amount = _d(item.valor_liquido)
             if amount <= ZERO:
@@ -96,33 +107,56 @@ def rebuild_cash_ledger(db, usuario_id: int) -> dict[str, int]:
                 origem="PROVENTO", origem_id=item_id, external=False,
                 description=f"Provento líquido #{item_id}",
             )
-            balances[currency] = balances.get(currency, ZERO) + amount
+            add_movement(
+                day=day, tipo="RETIRADA", moeda=currency, valor=-amount,
+                cambio=fx, origem="RETIRADA_PROVENTO", origem_id=item_id, external=True,
+                description=f"Retirada integral do provento #{item_id}",
+            )
         elif event_type == "RENDA_FIXA":
             amount = _d(item.valor)
             if item.tipo == "APLICACAO":
-                shortfall = max(amount - balances["BRL"], ZERO)
-                if shortfall > ZERO:
-                    add_movement(
-                        day=day, tipo="APORTE_RF", moeda="BRL", valor=shortfall,
-                        cambio=Decimal("1"), origem="APORTE_RF", origem_id=item_id,
-                        external=True, description=f"Aporte automático para renda fixa #{item.renda_fixa_id}",
-                    )
-                    balances["BRL"] += shortfall
+                add_movement(
+                    day=day, tipo="APORTE", moeda="BRL", valor=amount,
+                    cambio=Decimal("1"), origem="APORTE_RF", origem_id=item_id,
+                    external=True, description=f"Aporte integral para renda fixa #{item.renda_fixa_id}",
+                )
                 amount = -amount
+                add_movement(
+                    day=day, tipo=item.tipo, moeda="BRL", valor=amount, cambio=Decimal("1"),
+                    origem="RENDA_FIXA", origem_id=item_id, external=False,
+                    description=f"Aplicação em renda fixa #{item.renda_fixa_id}",
+                )
             elif item.tipo == "IMPOSTO":
-                if amount > balances["BRL"]:
-                    raise ValueError(
-                        f"Saldo de caixa insuficiente para o imposto de renda fixa em {day:%d/%m/%Y}. "
-                        "Registre primeiro o recebimento que originou o imposto ou ajuste a data."
-                    )
-                amount = -amount
-            add_movement(
-                day=day, tipo=item.tipo, moeda="BRL", valor=amount, cambio=Decimal("1"),
-                origem="RENDA_FIXA", origem_id=item_id, external=False,
-                description=f"{item.tipo.title()} em renda fixa #{item.renda_fixa_id}",
-            )
-            balances["BRL"] += amount
+                add_movement(
+                    day=day, tipo="APORTE", moeda="BRL", valor=amount,
+                    cambio=Decimal("1"), origem="APORTE_IMPOSTO", origem_id=item_id,
+                    external=True, description=f"Aporte para pagamento de imposto #{item_id}",
+                )
+                add_movement(
+                    day=day, tipo="IMPOSTO", moeda="BRL", valor=-amount, cambio=Decimal("1"),
+                    origem="RENDA_FIXA", origem_id=item_id, external=False,
+                    description=f"Imposto em renda fixa #{item.renda_fixa_id}",
+                )
+            else:
+                add_movement(
+                    day=day, tipo=item.tipo, moeda="BRL", valor=amount, cambio=Decimal("1"),
+                    origem="RENDA_FIXA", origem_id=item_id, external=False,
+                    description=f"{item.tipo.title()} em renda fixa #{item.renda_fixa_id}",
+                )
+                add_movement(
+                    day=day, tipo="RETIRADA", moeda="BRL", valor=-amount,
+                    cambio=Decimal("1"), origem="RETIRADA_RF", origem_id=item_id,
+                    external=True, description=f"Retirada integral em renda fixa #{item.renda_fixa_id}",
+                )
     return counts
+
+
+def rebuild_user_cash_ledger(usuario_id: int) -> dict[str, int]:
+    """Rebuild and commit one user's paired flow history."""
+    with get_session() as db:
+        result = rebuild_cash_ledger(db, usuario_id)
+        db.commit()
+    return result
 
 
 def sync_operation_movement(db, operation: Operacao) -> None:

@@ -498,7 +498,7 @@ def add_fixed_income_movement(usuario_id: int, renda_fixa_id: int, *, tipo: str,
             db.add(movement)
             rebuild_cash_ledger(db, usuario_id)
             db.commit()
-        return True, "Movimentação registrada e caixa recalculado."
+        return True, "Movimentação registrada e fluxos pareados recalculados."
     except Exception as exc:
         return False, str(exc)
 
@@ -515,7 +515,7 @@ def delete_fixed_income(usuario_id: int, renda_fixa_id: int) -> tuple[bool, str]
             db.flush()
             rebuild_cash_ledger(db, usuario_id)
             db.commit()
-        return True, "Investimento e movimentações excluídos; caixa recalculado."
+        return True, "Investimento e movimentações excluídos; fluxos pareados reconstruídos."
     except Exception as exc:
         message = str(exc)
         if "portfolio_snapshot_renda_fixa_items" in message or "FOREIGN KEY constraint failed" in message:
