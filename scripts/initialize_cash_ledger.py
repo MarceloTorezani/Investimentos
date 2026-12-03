@@ -12,6 +12,7 @@ from database import cash_models  # noqa: F401
 from config.database import get_session
 from database.investment_models import Operacao
 from database.proventos_models import Provento, ReinvestimentoProvento
+from database.fixed_income_models import RendaFixaMovimentacao
 from services.cash_service import rebuild_cash_ledger
 
 
@@ -20,6 +21,7 @@ def main() -> None:
         user_ids = set(db.scalars(select(Operacao.usuario_id).distinct()).all())
         user_ids.update(db.scalars(select(Provento.usuario_id).distinct()).all())
         user_ids.update(db.scalars(select(ReinvestimentoProvento.usuario_id).distinct()).all())
+        user_ids.update(db.scalars(select(RendaFixaMovimentacao.usuario_id).distinct()).all())
         for usuario_id in sorted(user_ids):
             rebuild_cash_ledger(db, int(usuario_id))
 
