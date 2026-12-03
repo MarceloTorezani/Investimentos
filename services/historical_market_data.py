@@ -171,6 +171,7 @@ class HistoricalMarketData:
                         pagination = (block.get("metadata") or {}).get("pagination") or {}
                         total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
                     if 'data' in payload:
+                        symbol = payload.get('metadata').get('ticker')
                         per_symbol.setdefault(str(symbol).upper(), []).extend(payload.get("data") or [])
                         pagination = (payload.get("metadata") or {}).get("pagination") or {}
                         total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
