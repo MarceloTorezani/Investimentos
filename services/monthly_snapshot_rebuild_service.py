@@ -237,6 +237,8 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
     )
     cash_by_day = sorted(cash, key=lambda item: (item.data_movimentacao, item.id))
     ignored = []
+    incomplete_months = []
+    zero_wealth_months = []
     created = updated = 0
 
     # Precompute month calculations before writing so provider gaps never create partial snapshots.
@@ -321,6 +323,10 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
             cash_brl = cash_balances["BRL"]
             cash_usd = cash_balances["USD"]
             wealth = market_total + cash_brl + (cash_usd * fx if fx is not None else ZERO)
+            if wealth is None or wealth <= ZERO:
+                zero_wealth_months.append(day)
+                ignored.append(f"{day:%d/%m/%Y}: patrimônio nulo ou zero; snapshot ignorado.")
+                continue
             result_total = market_total + sales + dividends - purchases
             return_pct = result_total / purchases * Decimal("100") if purchases > ZERO else ZERO
             calculated_months.append({
@@ -332,9 +338,11 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
                 "cash_brl": cash_brl, "cash_usd": cash_usd, "fx": fx,
             })
         except ValueError as exc:
-            ignored.append(f"{day:%d/%m/%Y}: {exc}")
+            message = f"{day:%d/%m/%Y}: {exc}"
+            ignored.append(message)
+            incomplete_months.append(message)
 
-    if not calculated_months:
+    if not calculated_months and incomplete_months:
         return {
             "criados": 0, "atualizados": 0, "ignorados": ignored,
             "erros": ["Nenhum mês pôde ser reconstruído com os dados disponíveis."],
@@ -398,9 +406,16 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
                 created += 1
             else:
                 updated += 1
+        for day in zero_wealth_months:
+            zero_snapshot = existing.get(day)
+            if zero_snapshot is not None:
+                db.execute(delete(PortfolioSnapshotItem).where(PortfolioSnapshotItem.snapshot_id == zero_snapshot.id))
+                db.execute(delete(PortfolioSnapshotRendaFixaItem).where(PortfolioSnapshotRendaFixaItem.snapshot_id == zero_snapshot.id))
+                db.delete(zero_snapshot)
+                removed += 1
         # A complete rebuild establishes one canonical snapshot per month.
         # Keep legacy daily records if any month could not be reconstructed.
-        if not ignored:
+        if not incomplete_months and calculated_months:
             month_end_dates = {month["date"] for month in calculated_months}
             legacy_rows = db.scalars(select(PortfolioSnapshot).where(
                 PortfolioSnapshot.usuario_id == usuario_id,
@@ -417,6 +432,7 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
         "criados": created, "atualizados": updated, "ignorados": ignored,
         "erros": price_errors,
         "removidos": removed,
+        "meses_patrimonio_zero": len(zero_wealth_months),
         "proventos_criados": dividend_sync.proventos_criados,
         "proventos_atualizados": dividend_sync.proventos_atualizados,
         "meses_processados": len(calculated_months),

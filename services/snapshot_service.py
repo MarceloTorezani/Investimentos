@@ -45,8 +45,9 @@ def save_daily_snapshot(
     rf_errors = portfolio.get("renda_fixa_erros", [])
     if rf_errors:
         return False, "Snapshot não salvo porque falta avaliação de renda fixa: " + "; ".join(rf_errors)
-    if portfolio.get("patrimonio_brl") is None:
-        return False, "Snapshot não salvo porque o patrimônio total não pôde ser calculado."
+    patrimonio = portfolio.get("patrimonio_brl")
+    if patrimonio is None or _d(patrimonio) <= ZERO:
+        return False, "Snapshot não salvo porque o patrimônio total é nulo ou zero."
 
     now = _now_sp()
     snapshot_date = snapshot_date or now.date()
@@ -66,7 +67,7 @@ def save_daily_snapshot(
             snapshot = PortfolioSnapshot(
                 usuario_id=usuario_id,
                 data_snapshot=snapshot_date,
-                patrimonio_brl=_d(portfolio["patrimonio_brl"]),
+                patrimonio_brl=_d(patrimonio),
                 custo_posicoes_brl=_d(portfolio["total_custo_brl"]),
                 resultado_realizado_brl=_d(portfolio["resultado_realizado_brl"]),
                 resultado_nao_realizado_brl=_d(portfolio["resultado_nao_realizado_brl"]),
@@ -82,7 +83,7 @@ def save_daily_snapshot(
             db.flush()
         else:
             snapshot.capturado_em = now
-            snapshot.patrimonio_brl = _d(portfolio["patrimonio_brl"])
+            snapshot.patrimonio_brl = _d(patrimonio)
             snapshot.custo_posicoes_brl = _d(portfolio["total_custo_brl"])
             snapshot.resultado_realizado_brl = _d(portfolio["resultado_realizado_brl"])
             snapshot.resultado_nao_realizado_brl = _d(portfolio["resultado_nao_realizado_brl"])
