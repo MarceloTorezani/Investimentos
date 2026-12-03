@@ -83,6 +83,7 @@ class HistoricalMarketData:
             response = requests.get(
                 f"{self.bq_url}/quotes", params={**params, "api_key": self.bq_key},
                 timeout=self.bq_timeout,
+                verify=False
             )
         except requests.RequestException:
             # Do not propagate requests' URL-bearing exception text because the
@@ -168,6 +169,10 @@ class HistoricalMarketData:
                             continue
                         per_symbol.setdefault(str(symbol).upper(), []).extend(block.get("data") or [])
                         pagination = (block.get("metadata") or {}).get("pagination") or {}
+                        total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
+                    if 'data' in payload:
+                        per_symbol.setdefault(str(symbol).upper(), []).extend(payload.get("data") or [])
+                        pagination = (payload.get("metadata") or {}).get("pagination") or {}
                         total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
                     page += 1
                 for asset in batch:
