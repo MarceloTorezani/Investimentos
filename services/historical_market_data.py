@@ -83,7 +83,6 @@ class HistoricalMarketData:
             response = requests.get(
                 f"{self.bq_url}/quotes", params={**params, "api_key": self.bq_key},
                 timeout=self.bq_timeout,
-                verify=False
             )
         except requests.RequestException:
             # Do not propagate requests' URL-bearing exception text because the
@@ -164,17 +163,26 @@ class HistoricalMarketData:
                         "from_date": start.isoformat(), "till_date": end.isoformat(),
                         "page": page, "limit": 10000,
                     })
-                    for symbol, block in payload.items():
-                        if not isinstance(block, dict):
-                            continue
-                        per_symbol.setdefault(str(symbol).upper(), []).extend(block.get("data") or [])
-                        pagination = (block.get("metadata") or {}).get("pagination") or {}
+                    # BQ returns a direct {metadata, data} object for one
+                    # ticker, but a {TICKER: {metadata, data}} map for batches.
+                    direct_data = payload.get("data")
+                    if isinstance(direct_data, list):
+                        metadata = payload.get("metadata") or {}
+                        symbol = str(metadata.get("ticker") or payload.get("ticker") or "").upper()
+                        if not symbol and len(batch) == 1:
+                            symbol = batch[0].codigo.upper()
+                        if symbol in per_symbol:
+                            per_symbol[symbol].extend(direct_data)
+                        pagination = metadata.get("pagination") or {}
                         total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
-                    if 'data' in payload:
-                        symbol = payload.get('metadata').get('ticker')
-                        per_symbol.setdefault(str(symbol).upper(), []).extend(payload.get("data") or [])
-                        pagination = (payload.get("metadata") or {}).get("pagination") or {}
-                        total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
+                    else:
+                        for symbol, block in payload.items():
+                            if not isinstance(block, dict) or not isinstance(block.get("data"), list):
+                                continue
+                            ticker = str(symbol).upper()
+                            per_symbol.setdefault(ticker, []).extend(block["data"])
+                            pagination = (block.get("metadata") or {}).get("pagination") or {}
+                            total_pages = max(total_pages, int(pagination.get("total_pages") or 1))
                     page += 1
                 for asset in batch:
                     points = per_symbol.get(asset.codigo.upper(), [])

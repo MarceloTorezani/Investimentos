@@ -360,7 +360,23 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
             snapshot = existing.get(day)
             was_created = snapshot is None
             if snapshot is None:
-                snapshot = PortfolioSnapshot(usuario_id=usuario_id, data_snapshot=day)
+                # These columns are NOT NULL. Set them before the first flush;
+                # flushing an empty snapshot first sends NULLs to MySQL.
+                snapshot = PortfolioSnapshot(
+                    usuario_id=usuario_id,
+                    data_snapshot=day,
+                    patrimonio_brl=month["wealth"],
+                    custo_posicoes_brl=month["cost"],
+                    resultado_realizado_brl=month["realized"],
+                    resultado_nao_realizado_brl=month["unrealized"],
+                    resultado_total_brl=month["result"],
+                    rentabilidade_pct=month["return_pct"],
+                    total_compras_brl=month["purchases"],
+                    total_vendas_brl=month["sales"],
+                    usd_brl=month["fx"],
+                    saldo_caixa_brl=month["cash_brl"],
+                    saldo_caixa_usd=month["cash_usd"],
+                )
                 db.add(snapshot)
                 db.flush()
             db.execute(delete(PortfolioSnapshotItem).where(PortfolioSnapshotItem.snapshot_id == snapshot.id))
