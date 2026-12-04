@@ -4,6 +4,7 @@ from auth.service import get_user_by_id
 from config.database import init_db, test_connection
 from pages.aportes import render_aportes
 from pages.acoes_corporativas import render_corporate_actions
+from pages.auditoria import render_auditoria
 from pages.caixa import render_caixa
 from pages.carteira import render_carteira
 from pages.proventos import render_proventos
@@ -63,8 +64,9 @@ def render_authenticated_shell() -> None:
             "status": "Status do sistema",
             "aportes": "Aportes",
             "carteira": "Carteira",
+            "auditoria": "Auditoria da carteira",
             "proventos": "Proventos",
-            "caixa": "Caixa",
+            "caixa": "Fluxos de caixa",
             "renda_fixa": "Renda fixa",
             "acoes_corporativas": "Desdobramentos e bonificações",
         }
@@ -78,7 +80,7 @@ def render_authenticated_shell() -> None:
         if st.button("Aportes", key="nav_aportes_module", use_container_width=True, type="secondary" if st.session_state.view != "aportes" else "primary"):
             st.session_state.view = "aportes"
             st.rerun()
-        if st.button("Caixa", key="nav_caixa_module", use_container_width=True, type="secondary" if st.session_state.view != "caixa" else "primary"):
+        if st.button("Fluxos de caixa", key="nav_caixa_module", use_container_width=True, type="secondary" if st.session_state.view != "caixa" else "primary"):
             st.session_state.view = "caixa"
             st.rerun()
         if st.button("Renda fixa", key="nav_renda_fixa_module", use_container_width=True, type="secondary" if st.session_state.view != "renda_fixa" else "primary"):
@@ -98,6 +100,8 @@ def render_authenticated_shell() -> None:
         render_aportes()
     elif st.session_state.view == "carteira":
         render_carteira()
+    elif st.session_state.view == "auditoria":
+        render_auditoria()
     elif st.session_state.view == "proventos":
         render_proventos()
     elif st.session_state.view == "caixa":
