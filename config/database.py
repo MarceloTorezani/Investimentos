@@ -80,5 +80,6 @@ def init_db() -> None:
     from database import cash_models  # noqa: F401
     from database import fixed_income_models  # noqa: F401
     from database import corporate_action_models  # noqa: F401
+    from database import snapshot_audit_models  # noqa: F401
 
     Base.metadata.create_all(bind=get_engine())
