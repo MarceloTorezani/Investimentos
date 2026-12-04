@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 # Register all SQLAlchemy models before accessing the database metadata.
-from database import cash_models, fixed_income_models, investment_models, models, proventos_models, snapshot_models, sync_models  # noqa: F401
+from database import cash_models, fixed_income_models, investment_models, models, proventos_models, snapshot_audit_models, snapshot_models, sync_models  # noqa: F401
 from config.database import get_session
 from database.models import Usuario
 from services.monthly_snapshot_rebuild_service import rebuild_monthly_snapshots

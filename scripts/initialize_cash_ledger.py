@@ -9,6 +9,7 @@ from database import snapshot_models  # noqa: F401
 from database import proventos_models  # noqa: F401
 from database import sync_models  # noqa: F401
 from database import cash_models  # noqa: F401
+from database import snapshot_audit_models  # noqa: F401
 from config.database import get_session
 from database.investment_models import Operacao
 from database.proventos_models import Provento, ReinvestimentoProvento
