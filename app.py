@@ -8,6 +8,7 @@ from pages.auditoria import render_auditoria
 from pages.caixa import render_caixa
 from pages.carteira import render_carteira
 from pages.proventos import render_proventos
+from pages.relatorios import render_relatorios
 from pages.renda_fixa import render_renda_fixa
 from pages.home import render_home, render_profile, render_system_status
 from pages.login import render_forgot_password, render_login
@@ -65,6 +66,7 @@ def render_authenticated_shell() -> None:
             "aportes": "Aportes",
             "carteira": "Carteira",
             "auditoria": "Auditoria da carteira",
+            "relatorios": "Relatórios",
             "proventos": "Proventos",
             "caixa": "Fluxos de caixa",
             "renda_fixa": "Renda fixa",
@@ -89,8 +91,6 @@ def render_authenticated_shell() -> None:
         if st.button("Desdobramentos e bonificações", key="nav_corporate_actions_module", use_container_width=True, type="secondary" if st.session_state.view != "acoes_corporativas" else "primary"):
             st.session_state.view = "acoes_corporativas"
             st.rerun()
-        st.button("Relatórios", key="disabled_module_relatorios", use_container_width=True, disabled=True)
-
         st.divider()
         if st.button("Sair", key="btn_logout_sidebar", use_container_width=True):
             st.session_state.clear()
@@ -102,6 +102,8 @@ def render_authenticated_shell() -> None:
         render_carteira()
     elif st.session_state.view == "auditoria":
         render_auditoria()
+    elif st.session_state.view == "relatorios":
+        render_relatorios()
     elif st.session_state.view == "proventos":
         render_proventos()
     elif st.session_state.view == "caixa":
