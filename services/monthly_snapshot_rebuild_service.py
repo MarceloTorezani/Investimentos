@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from bisect import bisect_right
 from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import joinedload
 
 from config.database import get_session
@@ -17,6 +18,7 @@ from database.fixed_income_models import PortfolioSnapshotRendaFixaItem, RendaFi
 from database.investment_models import Operacao
 from database.proventos_models import Provento
 from database.snapshot_models import PortfolioSnapshot, PortfolioSnapshotItem
+from database.snapshot_audit_models import SnapshotRebuildAudit
 from services.brapi_fixed_income import MacroObservation, TreasuryQuote, fetch_macro_series, list_treasury_quotes
 from services.cash_service import SYSTEM_ORIGINS, rebuild_cash_ledger
 from services.corporate_action_math import apply_corporate_action, ordered_history
@@ -115,7 +117,7 @@ def _state_at(operations, actions, day: date):
     return states, purchases, sales, realized
 
 
-def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> dict[str, object]:
+def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> dict[str, object]:
     """Fetches history and replaces month-end snapshots since the first application.
 
     Proventos are backfilled first so historical cash and return calculations
@@ -453,3 +455,74 @@ def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> 
         "proventos_atualizados": dividend_sync.proventos_atualizados,
         "meses_processados": len(calculated_months),
     }
+
+
+def _persist_rebuild_audit(usuario_id: int, started_at, result: dict[str, object], status: str) -> None:
+    with get_session() as db:
+        db.add(SnapshotRebuildAudit(
+            usuario_id=usuario_id,
+            iniciado_em=started_at,
+            concluido_em=_now_sp(),
+            status=status,
+            meses_processados=int(result.get("meses_processados", 0) or 0),
+            criados=int(result.get("criados", 0) or 0),
+            atualizados=int(result.get("atualizados", 0) or 0),
+            removidos=int(result.get("removidos", 0) or 0),
+            ignorados_json=json.dumps(result.get("ignorados", []), ensure_ascii=False, default=str),
+            erros_json=json.dumps(result.get("erros", []), ensure_ascii=False, default=str),
+        ))
+        db.commit()
+
+
+def rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) -> dict[str, object]:
+    """Run the idempotent rebuild and retain its outcome for portfolio audit."""
+    started_at = _now_sp()
+    try:
+        result = _rebuild_monthly_snapshots(usuario_id, today=today)
+    except Exception as exc:
+        _persist_rebuild_audit(usuario_id, started_at, {"erros": [str(exc)]}, "FALHA")
+        raise
+
+    errors = result.get("erros", []) or []
+    ignored = result.get("ignorados", []) or []
+    processed = int(result.get("meses_processados", 0) or 0)
+    if errors and not processed:
+        status = "FALHA"
+    elif errors or ignored:
+        status = "PARCIAL"
+    else:
+        status = "CONCLUIDO"
+    _persist_rebuild_audit(usuario_id, started_at, result, status)
+    return result
+
+
+def latest_snapshot_rebuild_audit(usuario_id: int) -> dict[str, object] | None:
+    with get_session() as db:
+        row = db.scalar(select(SnapshotRebuildAudit).where(
+            SnapshotRebuildAudit.usuario_id == usuario_id,
+        ).order_by(desc(SnapshotRebuildAudit.id)).limit(1))
+        if row is None:
+            return None
+        return _audit_row(row)
+
+
+def _audit_row(row: SnapshotRebuildAudit) -> dict[str, object]:
+    return {
+        "iniciado_em": row.iniciado_em,
+        "concluido_em": row.concluido_em,
+        "status": row.status,
+        "meses_processados": row.meses_processados,
+        "criados": row.criados,
+        "atualizados": row.atualizados,
+        "removidos": row.removidos,
+        "ignorados": json.loads(row.ignorados_json or "[]"),
+        "erros": json.loads(row.erros_json or "[]"),
+    }
+
+
+def list_snapshot_rebuild_audits(usuario_id: int, limit: int = 10) -> list[dict[str, object]]:
+    with get_session() as db:
+        rows = db.scalars(select(SnapshotRebuildAudit).where(
+            SnapshotRebuildAudit.usuario_id == usuario_id,
+        ).order_by(desc(SnapshotRebuildAudit.id)).limit(limit)).all()
+        return [_audit_row(row) for row in rows]
