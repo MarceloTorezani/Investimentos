@@ -144,6 +144,15 @@ def render_performance(usuario_id: int, portfolio: dict) -> None:
     c3.metric("TWR anualizada", _pct(performance["twr_anualizada_pct"]))
     c4.metric("Ganho econômico acumulado", _brl(portfolio["resultado_economico_com_proventos_brl"]))
 
+    st.markdown("#### Rentabilidade acima da inflação")
+    r1, r2, r3 = st.columns(3)
+    r1.metric("XIRR real anualizada", _pct(performance["xirr_real_pct"]))
+    r2.metric("TWR real acumulada", _pct(performance["twr_real_pct"]))
+    r3.metric("TWR real anualizada", _pct(performance["twr_real_anualizada_pct"]))
+    st.caption(performance["rentabilidade_real_status"])
+    if performance["xirr_real_data_fim"]:
+        st.caption(f"XIRR real avaliada até o snapshot de {performance['xirr_real_data_fim']:%d/%m/%Y}.")
+
     st.caption(
         f"Resultado realizado: {_brl(portfolio['resultado_realizado_brl'])} | "
         f"Resultado não realizado: {_brl(portfolio['resultado_nao_realizado_brl'])} | "
@@ -190,6 +199,24 @@ def render_performance(usuario_id: int, portfolio: dict) -> None:
                 "Fluxos no período": "R$ {:,.2f}",
                 "TWR do período": "{:,.2f}%",
             }),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    if performance["twr_real_intervalos"]:
+        st.subheader("Intervalos do TWR real")
+        frame = pd.DataFrame([{
+            "Início": row["data_inicio"],
+            "Fim": row["data_fim"],
+            "Fluxos no período": float(row["fluxos_brl"]),
+            "TWR real do período": float(row["rentabilidade_pct"]) if row["rentabilidade_pct"] is not None else None,
+            "Status": row["status"],
+        } for row in performance["twr_real_intervalos"]])
+        st.dataframe(
+            frame.style.format({
+                "Fluxos no período": "R$ {:,.2f}",
+                "TWR real do período": "{:,.2f}%",
+            }, na_rep="—"),
             use_container_width=True,
             hide_index=True,
         )

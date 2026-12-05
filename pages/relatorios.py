@@ -23,6 +23,8 @@ def _workbook_bytes(report: dict) -> bytes:
     buffer = BytesIO()
     sheets = [
         ("Evolucao mensal", report["snapshots"]),
+        ("Rentabilidade real", report["rentabilidade_real_mensal"]),
+        ("Posicoes corrigidas", report["posicoes_corrigidas"]),
         ("Operacoes", report["operacoes"]),
         ("Proventos", report["proventos"]),
         ("Renda fixa", report["renda_fixa"]),
@@ -82,6 +84,17 @@ def render_relatorios() -> None:
         "O demonstrativo anual é material de conferência e não substitui a validação dos dados fiscais."
     )
 
+    real_months = [row for row in report["rentabilidade_real_mensal"] if row["Status"] == "Disponível"]
+    latest_real = real_months[-1] if real_months else None
+    if latest_real:
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Custo econômico corrigido", _brl(latest_real["Custo econômico corrigido (R$)"]))
+        r2.metric("Resultado real das posições", _brl(latest_real["Resultado real das posições (R$)"]))
+        r3.metric("Rentabilidade real das posições", f"{latest_real['Rentabilidade real das posições (%)']:.2f}%")
+        st.caption(f"Posições abertas em {latest_real['Data']:%d/%m/%Y}, corrigidas pelo IPCA até {latest_real['IPCA corrigido até']}. {report['ipca_status']}.")
+    else:
+        st.info(report["ipca_status"])
+
     st.download_button(
         "Exportar relatório completo em Excel",
         data=_workbook_bytes(report),
@@ -97,7 +110,7 @@ def render_relatorios() -> None:
         key="download_annual_investment_report_csv",
     )
 
-    tabs = st.tabs(["Visão geral", "Operações", "Proventos", "Renda fixa", "Resumo anual e pendências"])
+    tabs = st.tabs(["Visão geral", "Rentabilidade real", "Operações", "Proventos", "Renda fixa", "Resumo anual e pendências"])
     with tabs[0]:
         monthly = pd.DataFrame(report["snapshots"])
         if monthly.empty:
@@ -111,27 +124,51 @@ def render_relatorios() -> None:
             st.dataframe(monthly, use_container_width=True, hide_index=True)
 
     with tabs[1]:
+        st.subheader("Custo econômico e retorno acima do IPCA")
+        st.caption(
+            "O custo corrigido é uma medida econômica. Ele permanece separado do custo nominal registrado. "
+            "Somente IPCA oficial publicado entra nesta análise; meses sem índice ficam sinalizados. "
+            "O resultado das posições abertas não inclui vendas, juros ou proventos já realizados."
+        )
+        real_frame = pd.DataFrame(report["rentabilidade_real_mensal"])
+        if real_frame.empty:
+            st.info(report["ipca_status"])
+        else:
+            if real_months:
+                chart = pd.DataFrame(real_months)[[
+                    "Data", "Custo nominal (R$)", "Custo econômico corrigido (R$)",
+                    "Patrimônio em posições (R$)",
+                ]].set_index("Data")
+                st.line_chart(chart, use_container_width=True)
+            st.dataframe(real_frame, use_container_width=True, hide_index=True)
+            if report["posicoes_corrigidas"]:
+                st.subheader("Posições no último fechamento com IPCA completo")
+                st.dataframe(pd.DataFrame(report["posicoes_corrigidas"]), use_container_width=True, hide_index=True)
+            else:
+                st.warning("Ainda não há um fechamento no período com IPCA e custos completos para todas as posições.")
+
+    with tabs[2]:
         st.subheader("Compras e vendas")
         if operations:
             st.dataframe(pd.DataFrame(operations), use_container_width=True, hide_index=True)
         else:
             st.info("Não há operações no período e classe selecionados.")
 
-    with tabs[2]:
+    with tabs[3]:
         st.subheader("Proventos")
         if dividends:
             st.dataframe(pd.DataFrame(dividends), use_container_width=True, hide_index=True)
         else:
             st.info("Não há proventos no período e classe selecionados.")
 
-    with tabs[3]:
+    with tabs[4]:
         st.subheader("Movimentações de renda fixa")
         if fixed:
             st.dataframe(pd.DataFrame(fixed), use_container_width=True, hide_index=True)
         else:
             st.info("Não há movimentações de renda fixa no período e classe selecionados.")
 
-    with tabs[4]:
+    with tabs[5]:
         st.subheader("Demonstrativo anual para conferência")
         summary = pd.DataFrame(report["resumo_anual"])
         if summary.empty:
