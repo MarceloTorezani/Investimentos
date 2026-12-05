@@ -293,7 +293,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
                         inflation_factor, missing = ipca_factor_between_months(start, end, rates)
                         if inflation_factor is None:
                             real_complete = False
-                            real_intervals.append({
+                            real_twr_intervals.append({
                                 "data_inicio": start, "data_fim": end,
                                 "rentabilidade_pct": None,
                                 "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
@@ -315,7 +315,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
                                 break
                             real_interval_flows.append((flow_date, amount / flow_factor))
                         if not interval_complete:
-                            real_intervals.append({
+                            real_twr_intervals.append({
                                 "data_inicio": start, "data_fim": end,
                                 "rentabilidade_pct": None,
                                 "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
@@ -327,7 +327,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
                             continue
                         real_growth *= Decimal("1") + real_period
                         real_intervals_count += 1
-                        real_intervals.append({
+                        real_twr_intervals.append({
                             "data_inicio": start, "data_fim": end,
                             "rentabilidade_pct": real_period * Decimal("100"),
                             "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
@@ -354,7 +354,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
         "xirr_real_pct": real_xirr_pct,
         "twr_real_pct": real_twr_pct,
         "twr_real_anualizada_pct": real_twr_annualized_pct,
-        "twr_real_intervalos": real_intervals,
+        "twr_real_intervalos": real_twr_intervals,
         "twr_real_data_inicio": real_twr_data_start,
         "twr_real_data_fim": real_twr_data_end,
         "xirr_real_data_fim": real_xirr_terminal_date,
