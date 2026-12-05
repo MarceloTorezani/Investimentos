@@ -1,5 +1,5 @@
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 
 ZERO = Decimal("0")
 
@@ -19,7 +19,9 @@ def apply_corporate_action(state: dict, action, bonus_entitlement: Decimal | Non
     new_quantity = old_quantity * factor
     if action.tipo == "BONIFICACAO":
         entitled_quantity = old_quantity if bonus_entitlement is None else _d(bonus_entitlement)
-        bonus_quantity = entitled_quantity * (factor - Decimal("1"))
+        theoretical_bonus_quantity = entitled_quantity * (factor - Decimal("1"))
+        # B3 bonificações credit whole shares. Discard any fractional remainder.
+        bonus_quantity = theoretical_bonus_quantity.to_integral_value(rounding=ROUND_DOWN)
         new_quantity = old_quantity + bonus_quantity
         unit_cost = action.valor_custo_unitario
         if unit_cost is None:

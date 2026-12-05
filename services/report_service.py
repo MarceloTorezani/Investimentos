@@ -7,11 +7,19 @@ from sqlalchemy.orm import joinedload
 
 from config.database import get_session
 from database.corporate_action_models import CorporateAction
-from database.fixed_income_models import RendaFixa, RendaFixaMovimentacao
+from database.fixed_income_models import PortfolioSnapshotRendaFixaItem, RendaFixa, RendaFixaMovimentacao
 from database.investment_models import Operacao
 from database.proventos_models import Provento, ReinvestimentoProvento
-from database.snapshot_models import PortfolioSnapshot
+from database.snapshot_models import PortfolioSnapshot, PortfolioSnapshotItem
 from services.corporate_action_math import apply_corporate_action, ordered_history, quantity_after_history
+from services.inflation_service import (
+    equity_costs_corrected_by_ipca,
+    fetch_ipca,
+    fixed_income_cost_corrected_by_ipca,
+    latest_ipca_competence,
+    month_end,
+    rate_map,
+)
 
 ZERO = Decimal("0")
 ASSET_LABELS = {
@@ -143,6 +151,15 @@ def build_investment_report(usuario_id: int, start: date, end: date, asset_filte
             PortfolioSnapshot.data_snapshot >= start,
             PortfolioSnapshot.data_snapshot <= end,
         ).order_by(PortfolioSnapshot.data_snapshot)).all()
+        snapshot_ids = [int(snapshot.id) for snapshot in snapshots]
+        snapshot_equity_items = db.scalars(select(PortfolioSnapshotItem).where(
+            PortfolioSnapshotItem.usuario_id == usuario_id,
+            PortfolioSnapshotItem.snapshot_id.in_(snapshot_ids),
+        )).all() if snapshot_ids else []
+        snapshot_fixed_items = db.scalars(select(PortfolioSnapshotRendaFixaItem).where(
+            PortfolioSnapshotRendaFixaItem.usuario_id == usuario_id,
+            PortfolioSnapshotRendaFixaItem.snapshot_id.in_(snapshot_ids),
+        )).all() if snapshot_ids else []
 
     record_by_id = {int(record.id): record for record in rf_records}
     reinvested_by_provento = defaultdict(lambda: ZERO)
@@ -256,6 +273,11 @@ def build_investment_report(usuario_id: int, start: date, end: date, asset_filte
         "Vendas acumuladas (R$)": float(_d(item.total_vendas_brl)),
     } for item in snapshots]
 
+    real_snapshot_rows, real_position_rows, ipca_status, ipca_competence = _real_valuation_rows(
+        operations, actions, rf_movements, snapshots,
+        snapshot_equity_items, snapshot_fixed_items, start, end,
+    )
+
     for item in proventos:
         asset_class = _asset_label(item.ativo)
         if asset_filter != "Todas" and asset_class != asset_filter:
@@ -366,9 +388,140 @@ def build_investment_report(usuario_id: int, start: date, end: date, asset_filte
 
     return {
         "snapshots": snapshot_rows,
+        "rentabilidade_real_mensal": real_snapshot_rows,
+        "posicoes_corrigidas": real_position_rows,
+        "ipca_status": ipca_status,
+        "ipca_competencia": ipca_competence,
         "operacoes": operation_rows,
         "proventos": provento_rows,
         "renda_fixa": fixed_rows,
         "resumo_anual": sorted(annual.values(), key=lambda row: (row["Ano"], row["Classe"])),
         "pendencias": sorted(pending_rows, key=lambda row: (row["Data"] or date.min, row["Classe"], row["Ativo"])),
     }
+
+
+def _real_valuation_rows(
+    operations, actions, rf_movements, snapshots, equity_items, fixed_items, start, end,
+):
+    if not snapshots:
+        return [], [], "Não há snapshots no período para calcular a rentabilidade real.", None
+
+    earliest_dates = [operation.data_operacao for operation in operations]
+    earliest_dates.extend(movement.data_movimentacao for movement in rf_movements if movement.tipo == "APLICACAO")
+    earliest = min(earliest_dates, default=start)
+    observation_end = min(end, max(snapshot.data_snapshot for snapshot in snapshots))
+    observations, error = fetch_ipca(earliest, observation_end)
+    if error:
+        return [], [], error, None
+    rates = rate_map(observations)
+    last_competence = latest_ipca_competence(observations, observation_end)
+    if last_competence is None:
+        return [], [], "Não há competência de IPCA publicada no período.", None
+
+    equity_by_snapshot = defaultdict(list)
+    fixed_by_snapshot = defaultdict(list)
+    for item in equity_items:
+        equity_by_snapshot[int(item.snapshot_id)].append(item)
+    for item in fixed_items:
+        fixed_by_snapshot[int(item.snapshot_id)].append(item)
+    movements_by_record = defaultdict(list)
+    for movement in rf_movements:
+        movements_by_record[int(movement.renda_fixa_id)].append(movement)
+
+    rows = []
+    details_by_snapshot = {}
+    for snapshot in snapshots:
+        snapshot_id = int(snapshot.id)
+        positions = equity_by_snapshot.get(snapshot_id, [])
+        fixed_positions = fixed_by_snapshot.get(snapshot_id, [])
+        corrected_equity = equity_costs_corrected_by_ipca(
+            operations, actions, snapshot.data_snapshot, rates
+        )
+        corrected_fixed = {}
+        if month_end((snapshot.data_snapshot.year, snapshot.data_snapshot.month)) <= month_end(last_competence):
+            for item in fixed_positions:
+                corrected_fixed[int(item.renda_fixa_id)] = fixed_income_cost_corrected_by_ipca(
+                    movements_by_record.get(int(item.renda_fixa_id), []), snapshot.data_snapshot, rates
+                )
+
+        issues = []
+        if (snapshot.data_snapshot.year, snapshot.data_snapshot.month) > last_competence:
+            issues.append(f"IPCA da competência {snapshot.data_snapshot:%m/%Y} ainda não publicado")
+        corrected_rows = []
+        corrected_total = ZERO
+        market_total = ZERO
+        nominal_cost = ZERO
+        for item in positions:
+            market = _d(item.valor_mercado_brl)
+            nominal_cost += _d(item.custo_posicao_brl)
+            market_total += market
+            cost_entry = corrected_equity.get(int(item.ativo_id))
+            adjusted_cost = cost_entry.get("custo_economico_corrigido_brl") if cost_entry else None
+            reason = cost_entry.get("motivo") if cost_entry else "Não foi possível reconstruir o custo da posição."
+            if adjusted_cost is None:
+                issues.append(f"{item.codigo}: {reason or 'custo corrigido indisponível'}")
+            else:
+                corrected_total += adjusted_cost
+            corrected_rows.append({
+                "Data do snapshot": snapshot.data_snapshot,
+                "Classe": item.tipo,
+                "Ativo": item.codigo,
+                "Quantidade": float(_d(item.quantidade)),
+                "Valor de mercado (R$)": float(market),
+                "Custo nominal (R$)": float(_d(item.custo_posicao_brl)),
+                "Custo econômico corrigido (R$)": float(adjusted_cost) if adjusted_cost is not None else None,
+                "Resultado real da posição (R$)": float(market - adjusted_cost) if adjusted_cost is not None else None,
+                "Rentabilidade real da posição (%)": float((market / adjusted_cost - Decimal("1")) * Decimal("100")) if adjusted_cost and adjusted_cost > ZERO else None,
+                "Pendência": reason if adjusted_cost is None else "",
+            })
+        for item in fixed_positions:
+            market = _d(item.valor_mercado_brl)
+            nominal_cost += _d(item.custo_posicao_brl)
+            market_total += market
+            adjusted_cost, reason = corrected_fixed.get(int(item.renda_fixa_id), (None, "IPCA não disponível"))
+            if adjusted_cost is None:
+                issues.append(f"{item.descricao}: {reason or 'custo corrigido indisponível'}")
+            else:
+                corrected_total += adjusted_cost
+            corrected_rows.append({
+                "Data do snapshot": snapshot.data_snapshot,
+                "Classe": "Renda fixa",
+                "Ativo": item.descricao,
+                "Quantidade": float(_d(item.quantidade)),
+                "Valor de mercado (R$)": float(market),
+                "Custo nominal (R$)": float(_d(item.custo_posicao_brl)),
+                "Custo econômico corrigido (R$)": float(adjusted_cost) if adjusted_cost is not None else None,
+                "Resultado real da posição (R$)": float(market - adjusted_cost) if adjusted_cost is not None else None,
+                "Rentabilidade real da posição (%)": float((market / adjusted_cost - Decimal("1")) * Decimal("100")) if adjusted_cost and adjusted_cost > ZERO else None,
+                "Pendência": reason or "",
+            })
+
+        status = "Disponível" if not issues else "IPCA/custo incompleto"
+        real_gain = market_total - corrected_total if not issues else None
+        real_return = (real_gain / corrected_total * Decimal("100")) if real_gain is not None and corrected_total > ZERO else None
+        rows.append({
+            "Data": snapshot.data_snapshot,
+            "IPCA corrigido até": (
+                f"{snapshot.data_snapshot.month:02d}/{snapshot.data_snapshot.year}"
+                if (snapshot.data_snapshot.year, snapshot.data_snapshot.month) <= last_competence
+                else f"{last_competence[1]:02d}/{last_competence[0]}"
+            ),
+            "Status": status,
+            "Patrimônio em posições (R$)": float(market_total),
+            "Custo nominal (R$)": float(nominal_cost),
+            "Custo econômico corrigido (R$)": float(corrected_total) if not issues else None,
+            "Resultado real das posições (R$)": float(real_gain) if real_gain is not None else None,
+            "Rentabilidade real das posições (%)": float(real_return) if real_return is not None else None,
+            "Pendências": "; ".join(dict.fromkeys(issues)),
+        })
+        details_by_snapshot[snapshot_id] = corrected_rows
+
+    valid = [snapshot for snapshot in reversed(snapshots) if next(
+        (row for row in rows if row["Data"] == snapshot.data_snapshot and row["Status"] == "Disponível"), None
+    )]
+    latest_valid = valid[0] if valid else None
+    details = details_by_snapshot.get(int(latest_valid.id), []) if latest_valid else []
+    status_text = f"IPCA oficial disponível até {last_competence[1]:02d}/{last_competence[0]}"
+    if not latest_valid:
+        status_text += "; não foi possível corrigir todas as posições de um fechamento no período"
+    return rows, details, status_text, last_competence

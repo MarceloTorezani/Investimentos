@@ -4,6 +4,7 @@ TWR uses Modified Dietz between available portfolio snapshots because the
 application does not yet store an end-of-day valuation for every trading day.
 Idle cash is excluded from return valuation by design.
 """
+from calendar import monthrange
 from datetime import date, datetime
 from decimal import Decimal
 import math
@@ -16,6 +17,13 @@ from database.investment_models import Operacao
 from database.proventos_models import Provento
 from database.snapshot_models import PortfolioSnapshot
 from database.fixed_income_models import RendaFixaMovimentacao
+from services.inflation_service import (
+    fetch_ipca,
+    ipca_factor_between_months,
+    latest_ipca_competence,
+    month_end,
+    rate_map,
+)
 
 ZERO = Decimal("0")
 
@@ -211,10 +219,147 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
     if twr_pct is not None and twr_days > 0 and chained_growth > ZERO:
         twr_annualized_pct = (chained_growth ** (Decimal("365") / Decimal(twr_days)) - Decimal("1")) * Decimal("100")
 
+    real_xirr_pct = None
+    real_twr_pct = None
+    real_twr_annualized_pct = None
+    real_xirr_terminal_date = None
+    real_twr_data_start = None
+    real_twr_data_end = None
+    real_twr_intervals = []
+    ipca_competence = None
+    real_status = "Não há snapshots mensais suficientes para calcular rentabilidade real."
+    flow_dates = [day for day, _ in xirr_flows]
+    flow_dates.extend(snapshot.data_snapshot for snapshot in snapshots)
+    if flow_dates:
+        ipca_points, ipca_error = fetch_ipca(min(flow_dates), valuation_date)
+        if ipca_error:
+            real_status = ipca_error
+        else:
+            rates = rate_map(ipca_points)
+            ipca_competence = latest_ipca_competence(ipca_points, valuation_date)
+            if ipca_competence is None:
+                real_status = "Não há IPCA oficial publicado para o período da carteira."
+            else:
+                cutoff = month_end(ipca_competence)
+                monthly_snapshots = [
+                    (value, snapshot) for value, snapshot in snapshot_values
+                    if snapshot.data_snapshot <= cutoff
+                    and snapshot.data_snapshot.day == monthrange(snapshot.data_snapshot.year, snapshot.data_snapshot.month)[1]
+                ]
+                monthly_snapshots.sort(key=lambda pair: pair[1].data_snapshot)
+                real_status = f"Rentabilidade real calculada com IPCA oficial até {ipca_competence[1]:02d}/{ipca_competence[0]}."
+
+                if monthly_snapshots:
+                    terminal_value, terminal_snapshot = monthly_snapshots[-1]
+                    real_xirr_terminal_date = terminal_snapshot.data_snapshot
+                    flows_to_terminal = [(day, amount) for day, amount in xirr_flows if day <= real_xirr_terminal_date]
+                    if flows_to_terminal:
+                        base_date = min(day for day, _ in flows_to_terminal)
+                        real_flows = []
+                        complete = True
+                        xirr_missing = set()
+                        for flow_date, amount in flows_to_terminal:
+                            factor, missing = ipca_factor_between_months(base_date, flow_date, rates)
+                            if factor is None:
+                                complete = False
+                                xirr_missing.update(missing)
+                                break
+                            real_flows.append((flow_date, amount / float(factor)))
+                        terminal_factor, terminal_missing = ipca_factor_between_months(
+                            base_date, real_xirr_terminal_date, rates
+                        )
+                        if terminal_factor is None:
+                            complete = False
+                            xirr_missing.update(terminal_missing)
+                        if complete:
+                            real_flows.append((real_xirr_terminal_date, float(terminal_value / terminal_factor)))
+                            real_rate = _xirr(real_flows)
+                            real_xirr_pct = Decimal(str(real_rate * 100)) if real_rate is not None else None
+                        elif xirr_missing:
+                            real_status += " A XIRR real não foi calculada; faltam competências de IPCA: " + ", ".join(
+                                f"{month[1]:02d}/{month[0]}" for month in sorted(xirr_missing)
+                            ) + "."
+
+                    real_growth = Decimal("1")
+                    real_complete = True
+                    real_intervals_count = 0
+                    for (previous_value, previous), (current_value, current) in zip(monthly_snapshots, monthly_snapshots[1:]):
+                        start = previous.data_snapshot
+                        end = current.data_snapshot
+                        interval_flows = [(day, amount) for day, amount in dietz_flows if start < day <= end]
+                        nominal_period = _dietz_return(previous_value, current_value, interval_flows, start, end)
+                        if nominal_period is None:
+                            continue
+                        inflation_factor, missing = ipca_factor_between_months(start, end, rates)
+                        if inflation_factor is None:
+                            real_complete = False
+                            real_intervals.append({
+                                "data_inicio": start, "data_fim": end,
+                                "rentabilidade_pct": None,
+                                "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
+                                "status": "IPCA ausente: " + ", ".join(f"{month[1]:02d}/{month[0]}" for month in missing),
+                            })
+                            continue
+                        # Calculate Modified Dietz in the start date's purchasing power.
+                        # Deflating each cash flow individually avoids treating every
+                        # contribution as if it occurred at the interval end.
+                        real_end_value = current_value / inflation_factor
+                        real_interval_flows = []
+                        interval_complete = True
+                        for flow_date, amount in interval_flows:
+                            flow_factor, flow_missing = ipca_factor_between_months(start, flow_date, rates)
+                            if flow_factor is None:
+                                interval_complete = False
+                                real_complete = False
+                                missing = sorted(set(missing) | set(flow_missing))
+                                break
+                            real_interval_flows.append((flow_date, amount / flow_factor))
+                        if not interval_complete:
+                            real_intervals.append({
+                                "data_inicio": start, "data_fim": end,
+                                "rentabilidade_pct": None,
+                                "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
+                                "status": "IPCA ausente: " + ", ".join(f"{month[1]:02d}/{month[0]}" for month in missing),
+                            })
+                            continue
+                        real_period = _dietz_return(previous_value, real_end_value, real_interval_flows, start, end)
+                        if real_period is None:
+                            continue
+                        real_growth *= Decimal("1") + real_period
+                        real_intervals_count += 1
+                        real_intervals.append({
+                            "data_inicio": start, "data_fim": end,
+                            "rentabilidade_pct": real_period * Decimal("100"),
+                            "fluxos_brl": sum((amount for _, amount in interval_flows), ZERO),
+                            "status": "Disponível",
+                        })
+                    if real_intervals_count and real_complete:
+                        real_twr_pct = (real_growth - Decimal("1")) * Decimal("100")
+                        real_twr_data_start = monthly_snapshots[0][1].data_snapshot
+                        real_twr_data_end = monthly_snapshots[-1][1].data_snapshot
+                        real_days = (real_twr_data_end - real_twr_data_start).days
+                        if real_days > 0 and real_growth > ZERO:
+                            real_twr_annualized_pct = (
+                                real_growth ** (Decimal("365") / Decimal(real_days)) - Decimal("1")
+                            ) * Decimal("100")
+                    elif not real_complete:
+                        real_status += " Há intervalos sem IPCA oficial; o TWR real acumulado não é exibido."
+                else:
+                    real_status += " Não há snapshot de fechamento compatível com a última competência publicada."
+
     return {
         "xirr_pct": Decimal(str(xirr_pct * 100)) if xirr_pct is not None else None,
         "twr_pct": twr_pct,
         "twr_anualizada_pct": twr_annualized_pct,
+        "xirr_real_pct": real_xirr_pct,
+        "twr_real_pct": real_twr_pct,
+        "twr_real_anualizada_pct": real_twr_annualized_pct,
+        "twr_real_intervalos": real_intervals,
+        "twr_real_data_inicio": real_twr_data_start,
+        "twr_real_data_fim": real_twr_data_end,
+        "xirr_real_data_fim": real_xirr_terminal_date,
+        "ipca_competencia": ipca_competence,
+        "rentabilidade_real_status": real_status,
         "twr_intervalos": intervals,
         "twr_data_inicio": first_snapshot_date,
         "twr_data_fim": snapshots[-1].data_snapshot if snapshots else None,
