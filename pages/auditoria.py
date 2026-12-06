@@ -126,6 +126,7 @@ def render_auditoria() -> None:
             "Rentabilidade (%)": "{:,.2f}%",
             "Compras desde fechamento anterior (R$)": "R$ {:,.2f}",
             "Vendas desde fechamento anterior (R$)": "R$ {:,.2f}",
+            "Proventos a receber (R$)": "R$ {:,.2f}",
             "Diferença patrimônio vs itens (R$)": "R$ {:,.2f}",
             "Diferença custo vs itens (R$)": "R$ {:,.2f}",
         }, na_rep="—"),

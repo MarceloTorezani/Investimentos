@@ -30,7 +30,7 @@ def render_home() -> None:
     c4.metric("Rentabilidade", pct(portfolio["rentabilidade_total_pct"]) if portfolio else "-")
     st.divider()
     st.subheader("Carteira")
-    st.info("O patrimônio considera as posições de renda variável e renda fixa avaliadas no período.")
+    st.info("O patrimônio considera as posições de renda variável e renda fixa, além dos proventos líquidos elegíveis a receber após a Data COM.")
 
     a, b, c = st.columns(3)
     with a:

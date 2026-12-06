@@ -295,6 +295,22 @@ def render_carteira() -> None:
     c2.metric("Custo das posições", _brl(portfolio["total_custo_brl"]))
     c3.metric("Resultado total", _brl(total_result), delta=_brl(total_result))
     c4.metric("Rentabilidade", _pct(portfolio["rentabilidade_total_pct"]), delta=_pct(portfolio["rentabilidade_total_pct"]))
+    if portfolio.get("proventos_a_receber_brl"):
+        st.caption(
+            f"O patrimônio inclui {_brl(portfolio['proventos_a_receber_brl'])} em proventos líquidos a receber "
+            f"({portfolio.get('proventos_a_receber_quantidade', 0)} evento(s) após a Data COM e ainda não pagos)."
+        )
+        st.caption("Reconstrua os snapshots históricos para atualizar os fechamentos antigos e o TWR com esses recebíveis.")
+    if portfolio.get("proventos_a_receber_sem_imposto"):
+        st.warning(
+            f"{portfolio['proventos_a_receber_sem_imposto']} provento(s) a receber sem imposto confirmado "
+            "não entraram no patrimônio nem na rentabilidade."
+        )
+    if portfolio.get("proventos_a_receber_sem_cambio"):
+        st.warning(
+            f"{portfolio['proventos_a_receber_sem_cambio']} provento(s) a receber sem câmbio disponível "
+            "não entraram no patrimônio nem na rentabilidade."
+        )
 
     c5, c6, c7 = st.columns(3)
     c5.metric("Resultado realizado", _brl(portfolio["resultado_realizado_brl"]))
