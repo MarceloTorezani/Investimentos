@@ -34,7 +34,8 @@ def save_daily_snapshot(
     """Cria ou atualiza um snapshot na data informada, se houver cotações completas."""
     positions = portfolio.get("posicoes", [])
     rf_positions = portfolio.get("renda_fixa_posicoes", [])
-    if not positions and not rf_positions and not portfolio.get("saldo_caixa_brl") and not portfolio.get("saldo_caixa_usd"):
+    if (not positions and not rf_positions and not portfolio.get("saldo_caixa_brl")
+            and not portfolio.get("saldo_caixa_usd") and not portfolio.get("proventos_a_receber_brl")):
         if portfolio.get("renda_fixa_erros"):
             return False, "Snapshot não salvo porque falta avaliação de renda fixa: " + "; ".join(portfolio["renda_fixa_erros"])
         return False, "Carteira sem posições ou saldo em caixa."
@@ -222,11 +223,7 @@ def recalculate_snapshots(usuario_id: int) -> dict[str, object]:
         ).order_by(CorporateAction.data_evento.asc(), CorporateAction.id.asc())).all() if asset_ids else []
         proventos = db.scalars(select(Provento).where(
             Provento.usuario_id == usuario_id,
-            Provento.status == "PAGO",
-            Provento.imposto_confirmado.is_(True),
-            Provento.valor_liquido_brl.is_not(None),
-            Provento.data_pagamento.is_not(None),
-        ).order_by(Provento.data_pagamento.asc(), Provento.id.asc())).all()
+        ).order_by(Provento.data_com.asc(), Provento.id.asc())).all()
         renda_fixa_movs = db.scalars(select(RendaFixaMovimentacao).where(
             RendaFixaMovimentacao.usuario_id == usuario_id,
         ).order_by(RendaFixaMovimentacao.data_movimentacao.asc(), RendaFixaMovimentacao.id.asc())).all()
@@ -312,13 +309,20 @@ def recalculate_snapshots(usuario_id: int) -> dict[str, object]:
                     unrealized_total += market_value - cost
 
                 cash_value = balances["BRL"] + balances["USD"] * fx_snapshot if fx_snapshot else balances["BRL"]
-                wealth = market_total + cash_value
+                from services.provento_service import proventos_receivable_value
+                receivables = proventos_receivable_value(proventos, snapshot.data_snapshot, fx_snapshot)
+                if not receivables["completo"]:
+                    raise ValueError("proventos a receber sem imposto confirmado ou câmbio histórico")
                 dividends = sum((
                     _d(provento.valor_liquido_brl)
                     for provento in proventos
-                    if provento.data_pagamento <= snapshot.data_snapshot
+                    if provento.status == "PAGO" and provento.imposto_confirmado
+                    and provento.valor_liquido_brl is not None
+                    and provento.data_pagamento is not None
+                    and provento.data_pagamento <= snapshot.data_snapshot
                 ), ZERO)
-                result_total = market_total + sales + dividends - purchases
+                wealth = market_total + cash_value + _d(receivables["valor_brl"])
+                result_total = market_total + _d(receivables["valor_brl"]) + sales + dividends - purchases
                 return_pct = result_total / purchases * Decimal("100") if purchases > ZERO else ZERO
 
                 db.execute(delete(PortfolioSnapshotItem).where(

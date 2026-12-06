@@ -162,9 +162,7 @@ def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) ->
         ).order_by(CorporateAction.data_evento, CorporateAction.id)).all() if asset_ids else []
         proventos = db.scalars(select(Provento).where(
             Provento.usuario_id == usuario_id,
-            Provento.status == "PAGO", Provento.imposto_confirmado.is_(True),
-            Provento.data_pagamento.is_not(None), Provento.valor_liquido_brl.is_not(None),
-        ).order_by(Provento.data_pagamento, Provento.id)).all()
+        ).order_by(Provento.data_com, Provento.data_pagamento, Provento.id)).all()
         cash = db.scalars(select(CashMovement).where(
             CashMovement.usuario_id == usuario_id,
             CashMovement.origem_tipo.in_(SYSTEM_ORIGINS),
@@ -234,7 +232,8 @@ def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) ->
         rf_by_id.setdefault(int(movement.renda_fixa_id), []).append(movement)
     prices_by_id = prices_by_asset
     dividends_by_payment = sorted(
-        (item for item in proventos if item.valor_liquido_brl is not None),
+        (item for item in proventos if item.status == "PAGO" and item.imposto_confirmado
+         and item.data_pagamento is not None and item.valor_liquido_brl is not None),
         key=lambda item: (item.data_pagamento, item.id),
     )
     cash_by_day = sorted(cash, key=lambda item: (item.data_movimentacao, item.id))
@@ -322,14 +321,18 @@ def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) ->
                 _d(item.valor_liquido_brl) for item in dividends_by_payment
                 if item.data_pagamento <= day
             ), ZERO)
+            from services.provento_service import proventos_receivable_value
+            receivables = proventos_receivable_value(proventos, day, fx)
+            if not receivables["completo"]:
+                raise ValueError("proventos a receber sem imposto confirmado ou câmbio histórico")
             cash_brl = cash_balances["BRL"]
             cash_usd = cash_balances["USD"]
-            wealth = market_total + cash_brl + (cash_usd * fx if fx is not None else ZERO)
+            wealth = market_total + _d(receivables["valor_brl"]) + cash_brl + (cash_usd * fx if fx is not None else ZERO)
             if wealth is None or wealth <= ZERO:
                 zero_wealth_months.append(day)
                 ignored.append(f"{day:%d/%m/%Y}: patrimônio nulo ou zero; snapshot ignorado.")
                 continue
-            result_total = market_total + sales + dividends - purchases
+            result_total = market_total + _d(receivables["valor_brl"]) + sales + dividends - purchases
             return_pct = result_total / purchases * Decimal("100") if purchases > ZERO else ZERO
             calculated_months.append({
                 "date": day, "positions": position_rows, "rf_positions": rf_rows,
@@ -337,6 +340,7 @@ def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) ->
                 "realized": realized, "unrealized": unrealized_total,
                 "wealth": wealth, "result": result_total, "return_pct": return_pct,
                 "purchases": purchases, "sales": sales, "dividends": dividends,
+                "proventos_a_receber": _d(receivables["valor_brl"]),
                 "cash_brl": cash_brl, "cash_usd": cash_usd, "fx": fx,
             })
         except ValueError as exc:

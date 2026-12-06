@@ -194,7 +194,9 @@ def calculate_portfolio(usuario_id: int) -> dict:
     total_sales += fixed_income_sales
 
     from services.provento_service import proventos_summary
-    prov_summary = proventos_summary(usuario_id)
+    prov_summary = proventos_summary(usuario_id, usd_brl=usd_brl)
+    if usd_brl is None and prov_summary.get("cambio_usd_brl") is not None:
+        usd_brl = prov_summary["cambio_usd_brl"]
     total_market = fixed_income_market
 
     for v in current:
@@ -224,14 +226,18 @@ def calculate_portfolio(usuario_id: int) -> dict:
             if v["custo_posicao_brl"]:
                 v["rentabilidade_pct"] = (v["resultado_nao_realizado_brl"] / v["custo_posicao_brl"]) * Decimal("100")
 
+    receivables_brl = prov_summary["a_receber_brl"]
+    total_market += receivables_brl
+
     cash_brl = balances.get("BRL", ZERO)
     cash_usd = balances.get("USD", ZERO)
     cash_value_brl = cash_brl + (cash_usd * usd_brl if usd_brl is not None else ZERO)
     wealth = total_market + cash_value_brl
     fx_complete = cash_usd == ZERO or usd_brl is not None
     market_complete = all(v.get("valor_mercado_brl") is not None for v in current) and fixed_income_complete
-    wealth_available = market_complete and fx_complete
-    result_available = market_complete
+    receivables_complete = prov_summary["a_receber_completo"]
+    wealth_available = market_complete and fx_complete and receivables_complete
+    result_available = market_complete and receivables_complete
     confirmed_dividends = prov_summary["liquido"]
     resultado_total = (
         total_market + total_sales + confirmed_dividends - total_purchases
@@ -239,7 +245,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
     )
     rentabilidade_total_pct = (
         (resultado_total / total_purchases) * Decimal("100")
-        if total_purchases > ZERO and result_available else ZERO
+        if total_purchases > ZERO and result_available else None
     )
 
     for v in current:
@@ -275,6 +281,12 @@ def calculate_portfolio(usuario_id: int) -> dict:
         "proventos_liquido_brl": prov_summary["liquido"],
         "proventos_reinvestido_brl": prov_summary["reinvestido"],
         "proventos_disponivel_brl": prov_summary["disponivel"],
+        "proventos_a_receber_brl": receivables_brl,
+        "proventos_a_receber_usd": prov_summary["a_receber_usd"],
+        "proventos_a_receber_quantidade": prov_summary["a_receber_quantidade"],
+        "proventos_a_receber_sem_imposto": prov_summary["a_receber_sem_imposto"],
+        "proventos_a_receber_sem_cambio": prov_summary["a_receber_sem_cambio"],
+        "proventos_recebiveis_completos": receivables_complete,
         "resultado_economico_com_proventos_brl": resultado_total,
         "rentabilidade_total_pct": rentabilidade_total_pct,
         "total_compras_brl": total_purchases,

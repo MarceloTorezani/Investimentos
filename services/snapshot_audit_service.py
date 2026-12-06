@@ -7,6 +7,7 @@ from sqlalchemy import select
 from config.database import get_session
 from database.fixed_income_models import PortfolioSnapshotRendaFixaItem, RendaFixa, RendaFixaMovimentacao
 from database.investment_models import Operacao
+from database.proventos_models import Provento
 from database.snapshot_models import PortfolioSnapshot, PortfolioSnapshotItem
 from services.monthly_snapshot_rebuild_service import list_snapshot_rebuild_audits, latest_snapshot_rebuild_audit
 from services.snapshot_service import _d, _now_sp
@@ -71,6 +72,9 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
             PortfolioSnapshotRendaFixaItem.usuario_id == usuario_id,
             PortfolioSnapshotRendaFixaItem.snapshot_id.in_(snapshot_ids),
         )).all() if snapshot_ids else []
+        proventos = db.scalars(select(Provento).where(
+            Provento.usuario_id == usuario_id,
+        )).all()
 
     starts = [op.data_operacao for op in operations]
     starts.extend(m.data_movimentacao for m in rf_movements)
@@ -114,6 +118,7 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
                 "Rentabilidade (%)": None,
                 "Compras desde fechamento anterior (R$)": None,
                 "Vendas desde fechamento anterior (R$)": None,
+                "Proventos a receber (R$)": None,
                 "Diferença patrimônio vs itens (R$)": None,
                 "Diferença custo vs itens (R$)": None,
             })
@@ -129,7 +134,10 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
         cash_usd = _d(snapshot.saldo_caixa_usd)
         fx = _d(snapshot.usd_brl) if snapshot.usd_brl is not None else None
         cash_value = cash_brl + (cash_usd * fx if fx is not None else ZERO)
-        wealth_difference = _d(snapshot.patrimonio_brl) - (item_market + cash_value)
+        from services.provento_service import proventos_receivable_value
+        receivables = proventos_receivable_value(proventos, day, fx)
+        receivable_value = _d(receivables["valor_brl"])
+        wealth_difference = _d(snapshot.patrimonio_brl) - (item_market + cash_value + receivable_value)
         cost_difference = _d(snapshot.custo_posicoes_brl) - item_cost
         notes = []
         if _d(snapshot.patrimonio_brl) <= ZERO:
@@ -140,6 +148,8 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
             notes.append("Patrimônio diverge da soma dos itens")
         if abs(cost_difference) > TOLERANCE:
             notes.append("Custo diverge da soma dos itens")
+        if not receivables["completo"]:
+            notes.append("Há provento elegível sem imposto confirmado ou câmbio histórico")
         status = "Divergência" if notes else "Conciliado"
         reason = "; ".join(notes)
         if notes:
@@ -159,6 +169,7 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
             "Rentabilidade (%)": float(_d(snapshot.rentabilidade_pct)),
             "Compras desde fechamento anterior (R$)": float(_d(snapshot.total_compras_brl) - previous_buys),
             "Vendas desde fechamento anterior (R$)": float(_d(snapshot.total_vendas_brl) - previous_sales),
+            "Proventos a receber (R$)": float(receivable_value),
             "Diferença patrimônio vs itens (R$)": float(wealth_difference),
             "Diferença custo vs itens (R$)": float(cost_difference),
         })
@@ -180,6 +191,17 @@ def get_snapshot_audit_report(usuario_id: int, *, today: date | None = None) -> 
             entry["Patrimônio (R$)"] += sum((_d(item.valor_mercado_brl) for item in fixed), ZERO)
             entry["Custo (R$)"] += sum((_d(item.custo_posicao_brl) for item in fixed), ZERO)
         allocation = [{key: float(value) if isinstance(value, Decimal) else value for key, value in row.items()} for row in grouped.values()]
+        receivables = proventos_receivable_value(
+            proventos, latest_snapshot.data_snapshot,
+            _d(latest_snapshot.usd_brl) if latest_snapshot.usd_brl is not None else None,
+        )
+        if _d(receivables["valor_brl"]) > ZERO:
+            grouped_receivable = {
+                "Tipo": "Proventos a receber",
+                "Patrimônio (R$)": _d(receivables["valor_brl"]),
+                "Custo (R$)": ZERO,
+            }
+            allocation.append(grouped_receivable)
 
     missing = sum(1 for row in monthly_rows if row["Status"] in {"Sem snapshot", "Ignorado"})
     return {

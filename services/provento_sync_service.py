@@ -60,10 +60,35 @@ def _previous_business_day(day: date, market: str = "B3") -> date:
 
 
 def _event_key(source: str, usuario_id: int, symbol: str, event_type: str,
-               reference_date: date | None) -> str:
-    # Unit rate deliberately omitted: provider corrections update the same event.
-    raw = f"{source}|{usuario_id}|{symbol.upper()}|{event_type.upper()}|{reference_date.isoformat() if reference_date else ''}"
+               reference_date: date | None, *, data_com: date | None = None,
+               data_ex: date | None = None, payment_date: date | None = None,
+               rate: Decimal | None = None, provider_id: str | None = None) -> str:
+    # Keep the legacy form available for callers that only know one reference date.
+    # Provider events are keyed by the complete payment identity so two distributions
+    # for the same ticker/COM date remain distinct when their dates or per-share rates differ.
+    if data_com is None and data_ex is None and payment_date is None and rate is None and provider_id is None:
+        identity = reference_date.isoformat() if reference_date else ""
+    elif provider_id is not None:
+        identity = f"PROVIDER_ID|{provider_id}"
+    else:
+        normalized_rate = format(rate.normalize(), "f") if rate is not None else ""
+        identity = "|".join((
+            data_com.isoformat() if data_com else "",
+            data_ex.isoformat() if data_ex else "",
+            payment_date.isoformat() if payment_date else "",
+            normalized_rate,
+            provider_id or "",
+        ))
+    raw = f"{source}|{usuario_id}|{symbol.upper()}|{event_type.upper()}|{identity}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _provider_event_id(event: dict) -> str | None:
+    for field in ("id", "eventId", "dividendId", "paymentId"):
+        value = event.get(field)
+        if value not in (None, ""):
+            return str(value).strip()
+    return None
 
 
 @dataclass
@@ -104,7 +129,7 @@ class BrapiProventoProvider:
             events = []
             for result in results:
                 data = result.get("data") or result
-                events.extend(data.get("cashDividends") or [])
+                events.extend(data.get("dividends") or [])
                 dividends_data = data.get("dividendsData") or {}
                 events.extend(dividends_data.get("cashDividends") or [])
         return events or []
@@ -259,7 +284,7 @@ def _normal_type(value: str) -> str:
 def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
                     data_com: date | None, data_ex: date | None,
                     payment_date: date | None, rate: Decimal,
-                    quantity: Decimal) -> Provento | None:
+                    quantity: Decimal, allowed_event_keys: set[str] | None = None) -> Provento | None:
     candidates = db.scalars(select(Provento).where(
         Provento.usuario_id == usuario_id,
         Provento.ativo_id == ativo_id,
@@ -271,6 +296,12 @@ def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
     )).all()
     tolerance = Decimal("0.000001")
     for item in candidates:
+        item_origin = getattr(item, "origem", "MANUAL")
+        item_key = getattr(item, "chave_externa", None)
+        if (allowed_event_keys is not None and item_origin != "MANUAL"
+                and item_origin != "YFINANCE" and item_key
+                and item_key not in allowed_event_keys):
+            continue
         if _normal_type(item.tipo) != _normal_type(tipo):
             continue
         existing_rate = _d(item.valor_por_unidade)
@@ -335,7 +366,11 @@ def _upsert_event(db, sync_id: int, uid: int, asset: Ativo, source: str,
         stats.eventos_ignorados += 1
         return
     existing_key = db.scalar(select(Provento).where(Provento.chave_externa == event_key))
-    existing = existing_key or _match_existing(db, uid, asset.id, tipo, data_com, data_ex, payment_date, rate, quantity)
+    legacy_key = _event_key(source, uid, asset.codigo, tipo, data_com or data_ex or payment_date)
+    existing = existing_key or _match_existing(
+        db, uid, asset.id, tipo, data_com, data_ex, payment_date, rate, quantity,
+        allowed_event_keys={event_key, legacy_key},
+    )
     if existing:
         if existing.origem == "MANUAL":
             stats.manuais_conciliados += 1
@@ -522,7 +557,12 @@ def sync_proventos(historico: bool = False, days_back: int = 120,
                             if quantity <= 0:
                                 stats.eventos_ignorados += 1
                                 continue
-                            key = _event_key(source, uid, symbol, tipo, reference_date)
+                            key = _event_key(
+                                source, uid, symbol, tipo, reference_date,
+                                data_com=data_com, data_ex=data_ex,
+                                payment_date=payment_date, rate=rate,
+                                provider_id=_provider_event_id(event),
+                            )
                             _upsert_event(
                                 db, int(log.id), uid, asset, source, key, tipo,
                                 data_com, data_ex, payment_date, rate, quantity,

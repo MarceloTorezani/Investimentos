@@ -118,10 +118,13 @@ def _snapshot_market_value(snapshot: PortfolioSnapshot) -> Decimal | None:
 
 def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
     """Treat purchases as contributions and sales/dividends as withdrawals."""
+    valuation_date = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
     with get_session() as db:
         proventos_sem_confirmacao = db.scalar(select(func.count(Provento.id)).where(
             Provento.usuario_id == usuario_id,
             Provento.status == "PAGO",
+            Provento.data_pagamento.is_not(None),
+            Provento.data_pagamento <= valuation_date,
             or_(
                 Provento.imposto_confirmado.is_(False),
                 Provento.valor_liquido_brl.is_(None),
@@ -137,6 +140,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
             Provento.imposto_confirmado.is_(True),
             Provento.valor_liquido_brl.is_not(None),
             Provento.data_pagamento.is_not(None),
+            Provento.data_pagamento <= valuation_date,
         ).order_by(Provento.data_pagamento.asc(), Provento.id.asc())).all()
         renda_fixa_movs = db.scalars(select(RendaFixaMovimentacao).where(
             RendaFixaMovimentacao.usuario_id == usuario_id,
@@ -183,9 +187,9 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
     valuation_available = (
         all(position.get("valor_mercado_brl") is not None for position in positions)
         and not portfolio.get("renda_fixa_erros")
+        and portfolio.get("proventos_recebiveis_completos", True)
     )
     valuation = portfolio.get("valor_mercado_brl") if valuation_available else None
-    valuation_date = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
     if valuation is not None:
         xirr_flows.append((valuation_date, float(_d(valuation))))
     xirr_pct = _xirr(xirr_flows) if valuation_available else None

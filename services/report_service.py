@@ -20,6 +20,7 @@ from services.inflation_service import (
     month_end,
     rate_map,
 )
+from services.provento_service import proventos_receivable_value
 
 ZERO = Decimal("0")
 ASSET_LABELS = {
@@ -261,17 +262,25 @@ def build_investment_report(usuario_id: int, start: date, end: date, asset_filte
             "Resultado realizado registrado (R$)": float(rf_result.get(int(movement.id), ZERO)),
         })
 
-    snapshot_rows = [{
-        "Data": item.data_snapshot,
-        "Patrimônio (R$)": float(_d(item.patrimonio_brl)),
-        "Custo das posições (R$)": float(_d(item.custo_posicoes_brl)),
-        "Resultado realizado (R$)": float(_d(item.resultado_realizado_brl)),
-        "Resultado não realizado (R$)": float(_d(item.resultado_nao_realizado_brl)),
-        "Resultado total (R$)": float(_d(item.resultado_total_brl)),
-        "Rentabilidade (%)": float(_d(item.rentabilidade_pct)),
-        "Compras acumuladas (R$)": float(_d(item.total_compras_brl)),
-        "Vendas acumuladas (R$)": float(_d(item.total_vendas_brl)),
-    } for item in snapshots]
+    snapshot_rows = []
+    for item in snapshots:
+        receivables = proventos_receivable_value(
+            proventos, item.data_snapshot,
+            _d(item.usd_brl) if item.usd_brl is not None else None,
+        )
+        snapshot_rows.append({
+            "Data": item.data_snapshot,
+            "Patrimônio (R$)": float(_d(item.patrimonio_brl)),
+            "Proventos a receber (R$)": float(_d(receivables["valor_brl"])),
+            "Recebíveis completos": bool(receivables["completo"]),
+            "Custo das posições (R$)": float(_d(item.custo_posicoes_brl)),
+            "Resultado realizado (R$)": float(_d(item.resultado_realizado_brl)),
+            "Resultado não realizado (R$)": float(_d(item.resultado_nao_realizado_brl)),
+            "Resultado total (R$)": float(_d(item.resultado_total_brl)),
+            "Rentabilidade (%)": float(_d(item.rentabilidade_pct)),
+            "Compras acumuladas (R$)": float(_d(item.total_compras_brl)),
+            "Vendas acumuladas (R$)": float(_d(item.total_vendas_brl)),
+        })
 
     real_snapshot_rows, real_position_rows, ipca_status, ipca_competence = _real_valuation_rows(
         operations, actions, rf_movements, snapshots,

@@ -24,6 +24,57 @@ def _d(value) -> Decimal:
     return Decimal(str(value)) if value is not None else Decimal("0")
 
 
+def proventos_receivable_value(
+    items: list[Provento], reference_date: date, usd_brl: Decimal | None = None,
+) -> dict[str, Decimal | int | bool]:
+    """Value eligible unpaid distributions at the reference date.
+
+    The COM date must have passed. Paid amounts stop being receivables on their
+    payment date; pending USD amounts are converted at the valuation-date rate.
+    """
+    amount_brl = Decimal("0")
+    amount_usd = Decimal("0")
+    count = 0
+    without_tax = 0
+    without_fx = 0
+    for item in items:
+        if item.data_com is None or item.data_com >= reference_date:
+            continue
+        already_paid = (
+            item.status == "PAGO"
+            and item.data_pagamento is not None
+            and item.data_pagamento <= reference_date
+        )
+        if already_paid:
+            continue
+        count += 1
+        if not item.imposto_confirmado:
+            without_tax += 1
+            continue
+        net = _d(item.valor_liquido)
+        currency = (item.moeda or "BRL").upper()
+        if currency == "BRL":
+            amount_brl += net
+        elif currency == "USD":
+            amount_usd += net
+            if usd_brl is not None and usd_brl > 0:
+                amount_brl += net * usd_brl
+            else:
+                without_fx += 1
+        elif item.valor_liquido_brl is not None:
+            amount_brl += _d(item.valor_liquido_brl)
+        else:
+            without_fx += 1
+    return {
+        "valor_brl": amount_brl,
+        "valor_usd": amount_usd,
+        "quantidade": count,
+        "sem_imposto_confirmado": without_tax,
+        "sem_cambio": without_fx,
+        "completo": without_tax == 0 and without_fx == 0,
+    }
+
+
 def _positive(value, label):
     try:
         v = Decimal(str(value))
@@ -363,18 +414,43 @@ def delete_reinvestment(usuario_id: int, reinvestimento_id: int) -> tuple[bool, 
         return False, f"Não foi possível excluir o reinvestimento: {exc}"
 
 
-def proventos_summary(usuario_id: int) -> dict:
+def proventos_summary(usuario_id: int, usd_brl: Decimal | None = None,
+                      as_of: date | None = None) -> dict:
+    as_of = as_of or date.today()
     with get_session() as db:
-        bruto = db.scalar(select(func.coalesce(func.sum(Provento.valor_bruto_brl), 0)).where(Provento.usuario_id == usuario_id, Provento.status == "PAGO")) or 0
-        imposto = db.scalar(select(func.coalesce(func.sum(Provento.imposto_brl), 0)).where(Provento.usuario_id == usuario_id, Provento.status == "PAGO", Provento.imposto_confirmado.is_(True))) or 0
-        liquido = db.scalar(select(func.coalesce(func.sum(Provento.valor_liquido_brl), 0)).where(Provento.usuario_id == usuario_id, Provento.status == "PAGO", Provento.imposto_confirmado.is_(True))) or 0
+        paid = (
+            Provento.usuario_id == usuario_id,
+            Provento.status == "PAGO",
+            Provento.data_pagamento.is_not(None),
+            Provento.data_pagamento <= as_of,
+        )
+        bruto = db.scalar(select(func.coalesce(func.sum(Provento.valor_bruto_brl), 0)).where(*paid)) or 0
+        imposto = db.scalar(select(func.coalesce(func.sum(Provento.imposto_brl), 0)).where(
+            *paid, Provento.imposto_confirmado.is_(True)
+        )) or 0
+        liquido = db.scalar(select(func.coalesce(func.sum(Provento.valor_liquido_brl), 0)).where(
+            *paid, Provento.imposto_confirmado.is_(True)
+        )) or 0
         reinvestido = db.scalar(select(func.coalesce(func.sum(ReinvestimentoProvento.valor_reinvestido), 0)).where(ReinvestimentoProvento.usuario_id == usuario_id)) or 0
         sem_imposto_confirmado = db.scalar(select(func.count(Provento.id)).where(
-            Provento.usuario_id == usuario_id, Provento.status == "PAGO", Provento.imposto_confirmado.is_(False)
+            *paid, Provento.imposto_confirmado.is_(False)
         )) or 0
         sem_cambio = db.scalar(select(func.count(Provento.id)).where(
-            Provento.usuario_id == usuario_id, Provento.status == "PAGO", Provento.moeda == "USD", Provento.cambio_brl.is_(None)
+            *paid, Provento.moeda == "USD", Provento.cambio_brl.is_(None)
         )) or 0
+        eligible = db.scalars(select(Provento).where(
+            Provento.usuario_id == usuario_id,
+            Provento.data_com.is_not(None),
+            Provento.data_com < as_of,
+        )).all()
+        receivables = proventos_receivable_value(eligible, as_of, usd_brl)
+        if receivables["valor_usd"] and usd_brl is None:
+            try:
+                from services.quote_service import get_currency_usd_brl
+                usd_brl = get_currency_usd_brl()
+                receivables = proventos_receivable_value(eligible, as_of, usd_brl)
+            except Exception:
+                pass
         return {
             "bruto": _d(bruto),
             "imposto": _d(imposto),
@@ -383,6 +459,13 @@ def proventos_summary(usuario_id: int) -> dict:
             "disponivel": _d(liquido) - _d(reinvestido),
             "sem_imposto_confirmado": int(sem_imposto_confirmado),
             "sem_cambio": int(sem_cambio),
+            "a_receber_brl": _d(receivables["valor_brl"]),
+            "a_receber_usd": _d(receivables["valor_usd"]),
+            "a_receber_quantidade": int(receivables["quantidade"]),
+            "a_receber_sem_imposto": int(receivables["sem_imposto_confirmado"]),
+            "a_receber_sem_cambio": int(receivables["sem_cambio"]),
+            "a_receber_completo": bool(receivables["completo"]),
+            "cambio_usd_brl": usd_brl,
         }
 
 
