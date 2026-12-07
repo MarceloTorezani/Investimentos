@@ -127,7 +127,8 @@ def render_relatorios() -> None:
         st.subheader("Custo econômico e retorno acima do IPCA")
         st.caption(
             "O custo corrigido é uma medida econômica. Ele permanece separado do custo nominal registrado. "
-            "Somente IPCA oficial publicado entra nesta análise; meses sem índice ficam sinalizados. "
+            "Usa IPCA realizado da BRAPI e projeção manual para competências sem valor realizado; "
+            "a fonte aparece na série mensal. Competências ausentes nas duas fontes ficam sinalizadas. "
             "O resultado das posições abertas não inclui vendas, juros ou proventos já realizados."
         )
         real_frame = pd.DataFrame(report["rentabilidade_real_mensal"])

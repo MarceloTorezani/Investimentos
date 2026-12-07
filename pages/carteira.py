@@ -276,9 +276,13 @@ def render_carteira() -> None:
         st.caption("Ativos sem cotação não entram no patrimônio até que a BRAPI disponibilize o preço.")
     for err in portfolio.get("renda_fixa_erros", []):
         st.warning(err)
-    estimated_ipca = portfolio.get("renda_fixa_ipca_estimado", [])
-    if estimated_ipca:
-        st.info("IPCA estimado em 0,3% ao mês nas posições: " + ", ".join(estimated_ipca) + ". O cálculo será atualizado após a BRAPI publicar o índice e renovar o cache temporário.")
+    projected_ipca = portfolio.get("renda_fixa_ipca_projecao_manual", [])
+    if projected_ipca:
+        st.info(
+            "Projeção mensal manual de IPCA usada nas posições: "
+            + ", ".join(projected_ipca)
+            + ". Quando a BRAPI publicar o IPCA realizado, ele substituirá a projeção no próximo recálculo."
+        )
     pending_bonus_costs = portfolio.get("bonificacao_custo_pendente", [])
     if pending_bonus_costs:
         st.warning(

@@ -9,6 +9,9 @@ from services.fixed_income_service import (
     update_debenture_exemption,
 )
 from services.brapi_fixed_income import clear_fixed_income_api_cache, fetch_macro_series, list_treasury_quotes
+from services.ipca_projection_service import (
+    delete_ipca_projection, list_ipca_projections, save_ipca_projection,
+)
 
 
 def _money(value) -> str:
@@ -72,7 +75,7 @@ def _display_positions(items) -> pd.DataFrame:
             "IR estimado": float(sum_if_complete("imposto_estimado_brl")) if sum_if_complete("imposto_estimado_brl") is not None else None,
             "Saldo líquido": float(sum_if_complete("valor_mercado_brl")) if sum_if_complete("valor_mercado_brl") is not None else None,
             "Atualização": max((item["data_cotacao"] for item in group_items if item["data_cotacao"]), default=None) or "—",
-            "IPCA estimado": any(item.get("ipca_estimado", False) for item in group_items),
+            "IPCA projetado manualmente": any(item.get("ipca_projecao_manual", False) for item in group_items),
         })
     return pd.DataFrame(rows)
 
@@ -146,8 +149,15 @@ def _render_applications(uid: int, treasury_prices) -> None:
             st.info("Ainda não há aplicações de renda fixa cadastradas.")
             return
         st.dataframe(_display_positions(items), use_container_width=True, hide_index=True)
-        if any(item.get("ipca_estimado") for item in items):
-            st.info("Uma ou mais posições usam IPCA estimado em 0,3% ao mês. Quando a BRAPI publicar o índice, o cálculo será atualizado automaticamente após a renovação do cache.")
+        projected_titles = [
+            item.get("registro").tesouro_titulo or item.get("registro").descricao
+            for item in items if item.get("ipca_projecao_manual")
+        ]
+        if projected_titles:
+            st.info(
+                "Projeção manual de IPCA usada em: " + ", ".join(projected_titles)
+                + ". O IPCA realizado da BRAPI substituirá a projeção no próximo recálculo."
+            )
         labels = {
             int(item["registro"].id): (
                 f"#{item['registro'].id} · {item['registro'].tesouro_titulo or item['registro'].descricao} · "
@@ -236,8 +246,54 @@ def _render_applications(uid: int, treasury_prices) -> None:
                         st.rerun()
 
 
-def _render_brapi_data(prices, treasury_error: str | None) -> None:
-    st.caption("SELIC, CDI, IPCA e Tesouro Direto são consultados diretamente na BRAPI. A aplicação não grava essas séries ou cotações no banco; a resposta fica em cache temporário na memória por até 15 minutos.")
+def _render_ipca_projection_admin(usuario_id: int, is_admin: bool) -> None:
+    st.subheader("Projeções mensais de IPCA")
+    if is_admin:
+        with st.form("rf_ipca_projection_form"):
+            competence = st.date_input("Competência", value=date.today().replace(day=1))
+            value = st.number_input(
+                "IPCA projetado (% no mês)", min_value=-99.999999, max_value=1000.0,
+                value=0.0, step=0.01, format="%.6f",
+                help="Informe a variação mensal estimada, por exemplo 0,35 para 0,35%.",
+            )
+            note = st.text_input("Observação (opcional)", max_chars=255)
+            save = st.form_submit_button("Salvar projeção global", type="primary")
+        if save:
+            ok, message = save_ipca_projection(usuario_id, competence, value, note)
+            (st.success if ok else st.error)(message)
+            if ok:
+                st.rerun()
+    else:
+        st.caption("As projeções são globais e podem ser cadastradas ou corrigidas por um administrador.")
+
+    projections = list_ipca_projections()
+    if not projections:
+        st.info("Nenhuma projeção manual de IPCA cadastrada.")
+        return
+    st.dataframe(pd.DataFrame([{
+        "Competência": item.competencia.strftime("%m/%Y"),
+        "Projeção mensal (%)": float(item.percentual),
+        "Observação": item.observacao or "",
+        "Atualizada em": item.atualizado_em,
+    } for item in projections]), use_container_width=True, hide_index=True)
+    if is_admin:
+        delete_options = {
+            int(item.id): f"{item.competencia:%m/%Y} · {float(item.percentual):.6f}%"
+            for item in projections
+        }
+        selected_id = st.selectbox(
+            "Projeção para remover", list(delete_options),
+            format_func=lambda key: delete_options[key], key="rf_ipca_projection_delete_select",
+        )
+        if st.button("Excluir projeção selecionada", key="btn_rf_ipca_projection_delete"):
+            ok, message = delete_ipca_projection(usuario_id, int(selected_id))
+            (st.success if ok else st.error)(message)
+            if ok:
+                st.rerun()
+
+
+def _render_brapi_data(prices, treasury_error: str | None, usuario_id: int, is_admin: bool) -> None:
+    st.caption("SELIC, CDI e preços do Tesouro Direto vêm da BRAPI. Projeções de IPCA ainda não divulgado são cadastradas manualmente pela administração e substituídas automaticamente pelo valor realizado da BRAPI. As séries ficam em cache temporário por até 15 minutos.")
     if treasury_error:
         st.warning(treasury_error)
     elif prices:
@@ -267,21 +323,27 @@ def _render_brapi_data(prices, treasury_error: str | None) -> None:
         for key, (name, unit) in labels.items():
             points = series.get(key, [])
             if points:
-                point = points[-1]
-                rows.append({"Indicador": name, "Valor": float(point.value), "Unidade": unit, "Data da observação": point.date})
+                point = max(points, key=lambda p: (p.date.year, p.date.month, p.date))
+                rows.append({
+                    "Indicador": name, "Valor": float(point.value), "Unidade": unit,
+                    "Data da observação": point.date,
+                    "Fonte": "Projeção manual" if point.source == "MANUAL" else "BRAPI",
+                    "Situação": "Projetado" if point.estimated else "Publicado",
+                })
         if rows:
             st.dataframe(pd.DataFrame(rows).style.format({"Valor": "{:,.4f}%"}), use_container_width=True, hide_index=True)
         else:
-            st.warning("A BRAPI não retornou observações recentes dos indicadores.")
+            st.warning("Não foram retornadas observações recentes dos indicadores.")
     except Exception as exc:
-        st.warning(f"Não foi possível consultar os indicadores da BRAPI: {exc}")
+        st.warning(f"Não foi possível consultar os indicadores econômicos: {exc}")
+    _render_ipca_projection_admin(usuario_id, is_admin)
 
 
 def render_renda_fixa() -> None:
     st.title("Renda fixa")
     st.caption("As aplicações são calculadas pela quantidade, preço unitário e indexador; juros, amortizações e impostos entram nos fluxos e na rentabilidade. O sistema não mantém posição de caixa.")
     st.info("O valor líquido da carteira desconta o IR estimado sobre o ganho acumulado. Imposto efetivamente pago é registrado como movimentação separada. LCI, LCA, CRI e CRA são isentos; debêntures têm a opção de isenção cadastrada pelo usuário.")
-    if st.button("Atualizar dados da BRAPI", key="btn_rf_refresh_brapi"):
+    if st.button("Atualizar dados econômicos", key="btn_rf_refresh_brapi"):
         clear_fixed_income_api_cache()
         st.rerun()
     uid = int(st.session_state.user_id)
@@ -291,8 +353,11 @@ def render_renda_fixa() -> None:
     except Exception as exc:
         treasury_prices = []
         treasury_error = f"Não foi possível consultar o catálogo do Tesouro Direto na BRAPI: {exc}"
-    tab_app, tab_data = st.tabs(["Aplicações", "Dados da BRAPI"])
+    tab_app, tab_data = st.tabs(["Aplicações", "Indicadores e projeções"])
     with tab_app:
         _render_applications(uid, treasury_prices)
     with tab_data:
-        _render_brapi_data(treasury_prices, treasury_error)
+        _render_brapi_data(
+            treasury_prices, treasury_error, uid,
+            bool(st.session_state.get("is_admin", False)),
+        )
