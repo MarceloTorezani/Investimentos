@@ -1,7 +1,7 @@
-"""Read-only BRAPI data used by fixed-income calculations.
+"""BRAPI market data and manual IPCA projections for fixed-income calculations.
 
-Macro observations and current Treasury quotes stay in process memory only;
-they are never written to the application database.
+BRAPI observations and Treasury quotes stay in process memory. Monthly IPCA
+projections entered by administrators are read from the global application table.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ def clear_fixed_income_api_cache() -> None:
 class MacroObservation:
     date: date
     value: Decimal
+    estimated: bool = False
+    source: str = "BRAPI"
 
 
 @dataclass(frozen=True)
@@ -107,33 +109,53 @@ def _date(value) -> date | None:
 
 
 def fetch_macro_series(symbols: set[str] | list[str] | tuple[str, ...], start: date, end: date) -> dict[str, list[MacroObservation]]:
-    """Fetch requested history. The short-lived cache is memory-only."""
+    """Fetch BRAPI history and fill missing IPCA months with global manual projections."""
     normalized = tuple(sorted({str(symbol).lower() for symbol in symbols if symbol}))
     if not normalized or end < start:
         return {}
     key = ("macro", normalized, start.isoformat(), end.isoformat(), _base_url())
 
     def load():
-        payload = _request("/api/v2/macro", params={
-            "symbols": ",".join(normalized),
-            "startDate": start.isoformat(), "endDate": end.isoformat(),
-            "sortOrder": "asc", "limit": "50000",
-        })
-        results = payload.get("results")
-        if not isinstance(results, list):
-            raise ValueError("A BRAPI não retornou a série histórica macroeconômica.")
         series: dict[str, list[MacroObservation]] = {}
-        for result in results:
-            metadata = result.get("series") or {}
-            slug = str(metadata.get("slug") or "").lower()
-            observations = result.get("observations") or []
-            parsed = []
-            for observation in observations:
-                point_date = _date(observation.get("date"))
-                value = _decimal(observation.get("value"))
-                if point_date is not None and value is not None:
-                    parsed.append(MacroObservation(point_date, value))
-            series[slug] = sorted(parsed, key=lambda point: point.date)
+        try:
+            payload = _request("/api/v2/macro", params={
+                "symbols": ",".join(normalized),
+                "startDate": start.isoformat(), "endDate": end.isoformat(),
+                "sortOrder": "asc", "limit": "50000",
+            })
+            results = payload.get("results")
+            if not isinstance(results, list):
+                raise ValueError("A BRAPI não retornou a série histórica macroeconômica.")
+            for result in results:
+                metadata = result.get("series") or {}
+                slug = str(metadata.get("slug") or "").lower()
+                observations = result.get("observations") or []
+                parsed = []
+                for observation in observations:
+                    point_date = _date(observation.get("date"))
+                    value = _decimal(observation.get("value"))
+                    if point_date is not None and value is not None:
+                        parsed.append(MacroObservation(point_date, value))
+                series[slug] = sorted(parsed, key=lambda point: point.date)
+        except Exception:
+            if "ipca" not in normalized:
+                raise
+        if "ipca" in normalized:
+            # Manual values are provisional only. A realized BRAPI value for
+            # the same month always takes precedence.
+            actual_by_month = {point.date.replace(day=1): point for point in series.get("ipca", [])}
+            from services.ipca_projection_service import list_ipca_projections
+
+            projections = list_ipca_projections(start, end)
+            for projection in projections:
+                point = MacroObservation(
+                    projection.competencia,
+                    Decimal(str(projection.percentual)),
+                    estimated=True,
+                    source="MANUAL",
+                )
+                actual_by_month.setdefault(point.date.replace(day=1), point)
+            series["ipca"] = sorted(actual_by_month.values(), key=lambda point: point.date)
         return series
 
     return _cached(key, load)

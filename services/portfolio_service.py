@@ -144,6 +144,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
     fixed_income_complete = True
     fixed_income_errors = []
     fixed_income_ipca_estimado = []
+    fixed_income_ipca_projetado_manual = []
     for item in fixed_income:
         fixed_income_purchases += item["aplicacoes"]
         fixed_income_sales += item["recebimentos"] - item["impostos_pagos"]
@@ -156,6 +157,8 @@ def calculate_portfolio(usuario_id: int) -> dict:
         record = item["registro"]
         if item.get("ipca_estimado"):
             fixed_income_ipca_estimado.append(record.tesouro_titulo or record.descricao)
+        if item.get("ipca_projecao_manual"):
+            fixed_income_ipca_projetado_manual.append(record.tesouro_titulo or record.descricao)
         value = item["valor_mercado_brl"]
         if value is None:
             fixed_income_complete = False
@@ -185,6 +188,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
             "aliquota_ir": item["aliquota_ir"], "data_cotacao": item["data_cotacao"],
             "tesouro_titulo": item.get("tesouro_titulo_calculado") or record.tesouro_titulo,
             "ipca_estimado": item.get("ipca_estimado", False),
+            "ipca_projecao_manual": item.get("ipca_projecao_manual", False),
             "taxa_percentual": record.taxa_percentual, "isento_ir": record.isento_ir,
             "aplicacao_id": int(record.id),
         })
@@ -264,6 +268,7 @@ def calculate_portfolio(usuario_id: int) -> dict:
         "renda_fixa_posicoes": fixed_income_positions,
         "renda_fixa_erros": fixed_income_errors,
         "renda_fixa_ipca_estimado": sorted(set(fixed_income_ipca_estimado)),
+        "renda_fixa_ipca_projecao_manual": sorted(set(fixed_income_ipca_projetado_manual)),
         "bonificacao_custo_pendente": [v["codigo"] for v in states.values() if v.get("bonificacao_custo_pendente")],
         "ativos": list(states.values()),
         "total_custo_brl": total_cost,

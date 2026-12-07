@@ -241,8 +241,11 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
         else:
             rates = rate_map(ipca_points)
             ipca_competence = latest_ipca_competence(ipca_points, valuation_date)
+            projected_ipca_months = {
+                (point.date.year, point.date.month) for point in ipca_points if point.estimated
+            }
             if ipca_competence is None:
-                real_status = "Não há IPCA oficial publicado para o período da carteira."
+                real_status = "Não há IPCA publicado ou projetado para o período da carteira."
             else:
                 cutoff = month_end(ipca_competence)
                 monthly_snapshots = [
@@ -251,7 +254,17 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
                     and snapshot.data_snapshot.day == monthrange(snapshot.data_snapshot.year, snapshot.data_snapshot.month)[1]
                 ]
                 monthly_snapshots.sort(key=lambda pair: pair[1].data_snapshot)
-                real_status = f"Rentabilidade real calculada com IPCA oficial até {ipca_competence[1]:02d}/{ipca_competence[0]}."
+                if ipca_competence in projected_ipca_months:
+                    real_status = (
+                        f"Rentabilidade real calculada com projeção manual de IPCA para "
+                        f"{ipca_competence[1]:02d}/{ipca_competence[0]}; a BRAPI substituirá o valor "
+                        "quando publicar o IPCA realizado."
+                    )
+                else:
+                    real_status = (
+                        f"Rentabilidade real calculada com IPCA realizado da BRAPI até "
+                        f"{ipca_competence[1]:02d}/{ipca_competence[0]}."
+                    )
 
                 if monthly_snapshots:
                     terminal_value, terminal_snapshot = monthly_snapshots[-1]
@@ -347,7 +360,7 @@ def calculate_performance(usuario_id: int, portfolio: dict) -> dict:
                                 real_growth ** (Decimal("365") / Decimal(real_days)) - Decimal("1")
                             ) * Decimal("100")
                     elif not real_complete:
-                        real_status += " Há intervalos sem IPCA oficial; o TWR real acumulado não é exibido."
+                        real_status += " Há intervalos sem IPCA publicado/projetado; o TWR real acumulado não é exibido."
                 else:
                     real_status += " Não há snapshot de fechamento compatível com a última competência publicada."
 

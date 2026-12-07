@@ -18,7 +18,6 @@ PRODUCTS = ("CDB", "LCI", "LCA", "CRI", "CRA", "Debênture", "Tesouro Direto", "
 INDEXERS = ("% do CDI", "CDI+", "SELIC", "IPCA", "IPCA+", "Pré-fixado", "Outro")
 MOVEMENT_TYPES = ("APLICACAO", "RESGATE", "JUROS", "AMORTIZACAO", "IMPOSTO")
 EXEMPT_PRODUCTS = {"LCI", "LCA", "CRI", "CRA"}
-IPCA_ESTIMATE_MONTHLY_PERCENT = Decimal("0.3")
 
 
 def _d(value) -> Decimal:
@@ -74,14 +73,17 @@ def _daily_macro_factor(
     return factor
 
 
-def _monthly_ipca_factor(observations: list[MacroObservation], start: date, end: date) -> tuple[Decimal, bool]:
+def _monthly_ipca_factor(
+    observations: list[MacroObservation], start: date, end: date
+) -> tuple[Decimal, bool, bool]:
     if end <= start:
-        return Decimal("1"), False
-    rates = {(point.date.year, point.date.month): point.value for point in observations}
+        return Decimal("1"), False, False
+    rates = {(point.date.year, point.date.month): point for point in observations}
     first_day = start + timedelta(days=1)
     month = first_day.replace(day=1)
     factor = Decimal("1")
     estimated = False
+    manual_projection = False
     while month <= end:
         if month.month == 12:
             next_month = date(month.year + 1, 1, 1)
@@ -90,45 +92,51 @@ def _monthly_ipca_factor(observations: list[MacroObservation], start: date, end:
         last_day = next_month - timedelta(days=1)
         covered_start = max(first_day, month)
         covered_end = min(end, last_day)
-        rate = rates.get((month.year, month.month))
-        if rate is None:
-            rate = IPCA_ESTIMATE_MONTHLY_PERCENT
+        point = rates.get((month.year, month.month))
+        if point is None:
+            raise ValueError(
+                f"Não há IPCA publicado pela BRAPI nem projeção manual cadastrada para {month:%m/%Y}. "
+                "Peça ao administrador para cadastrar a projeção mensal dessa competência."
+            )
+        rate = point.value
+        if point.estimated:
             estimated = True
+            manual_projection = manual_projection or point.source == "MANUAL"
         if rate <= Decimal("-100"):
             raise ValueError("IPCA inválido recebido da BRAPI.")
         covered_days = Decimal((covered_end - covered_start).days + 1)
         full_month_days = Decimal((last_day - month).days + 1)
         factor *= (Decimal("1") + rate / Decimal("100")) ** (covered_days / full_month_days)
         month = next_month
-    return factor, estimated
+    return factor, estimated, manual_projection
 
 
 def return_factor(
     record: RendaFixa, start: date, end: date, indicators: dict[str, list[MacroObservation]]
-) -> tuple[Decimal, bool]:
-    """Accrue each application against BRAPI history; missing monthly IPCA uses 0.3%."""
+) -> tuple[Decimal, bool, bool]:
+    """Accrue each application using published BRAPI or manual IPCA projections."""
     if end <= start:
-        return Decimal("1"), False
+        return Decimal("1"), False, False
     indexer = record.indexador
     rate = _d(record.taxa_percentual)
     days = Decimal(_calendar_days(start, end))
     if indexer in {"Pré-fixado", "Outro"}:
-        return (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365")), False
+        return (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365")), False, False
     if indexer == "% do CDI":
-        return _daily_macro_factor(indicators.get("cdi", []), start, end, rate / Decimal("100")), False
+        return _daily_macro_factor(indicators.get("cdi", []), start, end, rate / Decimal("100")), False, False
     if indexer == "CDI+":
         cdi = _daily_macro_factor(indicators.get("cdi", []), start, end)
         spread = (Decimal("1") + rate / Decimal("100")) ** (Decimal(_business_days(start, end)) / Decimal("252"))
-        return cdi * spread, False
+        return cdi * spread, False, False
     if indexer == "SELIC":
         multiplier = rate / Decimal("100") if rate > ZERO else Decimal("1")
-        return _daily_macro_factor(indicators.get("selic", []), start, end, multiplier), False
+        return _daily_macro_factor(indicators.get("selic", []), start, end, multiplier), False, False
     if indexer == "IPCA":
         return _monthly_ipca_factor(indicators.get("ipca", []), start, end)
     if indexer == "IPCA+":
-        ipca, estimated = _monthly_ipca_factor(indicators.get("ipca", []), start, end)
+        ipca, estimated, projected = _monthly_ipca_factor(indicators.get("ipca", []), start, end)
         spread = (Decimal("1") + rate / Decimal("100")) ** (days / Decimal("365"))
-        return ipca * spread, estimated
+        return ipca * spread, estimated, projected
     raise ValueError(f"O indexador {indexer} ainda não possui fórmula de cálculo definida.")
 
 
@@ -260,7 +268,7 @@ def _calculate_one(
             "resultado_fluxos_liquidos": cash_receipts - taxes_paid,
             "resultado_realizado_brl": _realized_result(movements),
             "preco_unitario_atual": ZERO, "data_cotacao": as_of,
-            "faltam_indicadores": False, "ipca_estimado": False,
+            "faltam_indicadores": False, "ipca_estimado": False, "ipca_projecao_manual": False,
         }
     quote_date = None
     quote_price = None
@@ -277,22 +285,26 @@ def _calculate_one(
     else:
         gross_value = ZERO
         ipca_estimated = False
+        ipca_manual_projection = False
         for movement in movements:
             if movement.tipo == "APLICACAO":
                 amount = _d(movement.valor)
-                factor, estimated = return_factor(record, movement.data_movimentacao, as_of, indicators)
+                factor, estimated, projected = return_factor(record, movement.data_movimentacao, as_of, indicators)
                 ipca_estimated = ipca_estimated or estimated
+                ipca_manual_projection = ipca_manual_projection or projected
                 gross_value += amount * factor
             elif movement.tipo in {"RESGATE", "JUROS", "AMORTIZACAO"}:
                 amount = _d(movement.valor)
-                factor, estimated = return_factor(record, movement.data_movimentacao, as_of, indicators)
+                factor, estimated, projected = return_factor(record, movement.data_movimentacao, as_of, indicators)
                 ipca_estimated = ipca_estimated or estimated
+                ipca_manual_projection = ipca_manual_projection or projected
                 gross_value -= amount * factor
         gross_value = max(gross_value, ZERO)
         quote_price = gross_value / units if units > ZERO else ZERO
         quote_date = as_of
     if record.produto == "Tesouro Direto":
         ipca_estimated = False
+        ipca_manual_projection = False
     if gross_value is None:
         net_value = None
         estimated_tax = None
@@ -315,6 +327,7 @@ def _calculate_one(
         "preco_unitario_atual": quote_price, "data_cotacao": quote_date,
         "faltam_indicadores": gross_value is None and record.produto != "Tesouro Direto",
         "ipca_estimado": ipca_estimated,
+        "ipca_projecao_manual": ipca_manual_projection,
         "tesouro_symbol_calculado": treasury_quote.symbol if treasury_quote else record.tesouro_symbol,
         "tesouro_titulo_calculado": treasury_quote.titulo if treasury_quote else record.tesouro_titulo,
     }
@@ -348,7 +361,7 @@ def list_fixed_income(usuario_id: int, as_of: date | None = None) -> list[dict]:
         try:
             macro_data = fetch_macro_series(symbols, earliest, as_of)
         except Exception as exc:
-            macro_error = f"Não foi possível consultar SELIC/CDI/IPCA na BRAPI: {exc}"
+            macro_error = f"Não foi possível consultar os indicadores macroeconômicos: {exc}"
 
     treasury_error = None
     treasury_quotes: dict[str, TreasuryQuote] = {}
@@ -379,7 +392,7 @@ def list_fixed_income(usuario_id: int, as_of: date | None = None) -> list[dict]:
                 "resultado_realizado_brl": _realized_result(record_movements),
                 "preco_unitario_atual": None, "data_cotacao": None,
                 "faltam_indicadores": record.produto != "Tesouro Direto",
-                "ipca_estimado": False, "calculation_error": str(exc),
+                "ipca_estimado": False, "ipca_projecao_manual": False, "calculation_error": str(exc),
             })
     return result
 

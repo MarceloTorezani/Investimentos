@@ -423,9 +423,12 @@ def _real_valuation_rows(
     if error:
         return [], [], error, None
     rates = rate_map(observations)
+    projected_competences = {
+        (point.date.year, point.date.month) for point in observations if point.estimated
+    }
     last_competence = latest_ipca_competence(observations, observation_end)
     if last_competence is None:
-        return [], [], "Não há competência de IPCA publicada no período.", None
+        return [], [], "Não há IPCA publicado nem projeção manual no período.", None
 
     equity_by_snapshot = defaultdict(list)
     fixed_by_snapshot = defaultdict(list)
@@ -515,6 +518,11 @@ def _real_valuation_rows(
                 if (snapshot.data_snapshot.year, snapshot.data_snapshot.month) <= last_competence
                 else f"{last_competence[1]:02d}/{last_competence[0]}"
             ),
+            "Fonte do IPCA": (
+                "Projeção manual"
+                if (snapshot.data_snapshot.year, snapshot.data_snapshot.month) in projected_competences
+                else "BRAPI"
+            ),
             "Status": status,
             "Patrimônio em posições (R$)": float(market_total),
             "Custo nominal (R$)": float(nominal_cost),
@@ -530,7 +538,14 @@ def _real_valuation_rows(
     )]
     latest_valid = valid[0] if valid else None
     details = details_by_snapshot.get(int(latest_valid.id), []) if latest_valid else []
-    status_text = f"IPCA oficial disponível até {last_competence[1]:02d}/{last_competence[0]}"
+    latest_is_projected = last_competence in projected_competences
+    status_text = (
+        f"IPCA com projeção manual para {last_competence[1]:02d}/{last_competence[0]}"
+        if latest_is_projected
+        else f"IPCA realizado da BRAPI disponível até {last_competence[1]:02d}/{last_competence[0]}"
+    )
+    if latest_is_projected:
+        status_text += "; o valor será substituído quando a BRAPI publicar o realizado"
     if not latest_valid:
         status_text += "; não foi possível corrigir todas as posições de um fechamento no período"
     return rows, details, status_text, last_competence

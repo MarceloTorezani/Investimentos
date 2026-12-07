@@ -1,7 +1,7 @@
 """Monthly IPCA helpers for real portfolio analytics.
 
-Only published BRAPI observations are used here. The 0.3% estimate remains
-specific to fixed-income valuation and is deliberately not used for real returns.
+Published BRAPI values take priority; global manual projections fill missing
+competences and carry source metadata through reports and performance status.
 """
 
 from __future__ import annotations
