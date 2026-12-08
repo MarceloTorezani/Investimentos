@@ -1,4 +1,4 @@
-"""Refresh indexed values daily and rebuild monthly snapshots at each month-end."""
+"""Refresh indexed values and replace the current-month snapshot daily."""
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -10,7 +10,8 @@ from database import cash_models, fixed_income_models, investment_models, models
 from config.database import get_session
 from database.models import Usuario
 from services.monthly_snapshot_rebuild_service import rebuild_monthly_snapshots
-from services.snapshot_service import refresh_indexed_fixed_income_snapshots
+from services.portfolio_service import calculate_portfolio
+from services.snapshot_service import refresh_indexed_fixed_income_snapshots, save_current_month_preview
 
 
 def main() -> None:
@@ -19,6 +20,7 @@ def main() -> None:
         user_ids = list(db.scalars(select(Usuario.id).where(Usuario.ativo.is_(True))).all())
 
     refreshed_count = 0
+    daily_snapshot_count = 0
     for usuario_id in user_ids:
         result = refresh_indexed_fixed_income_snapshots(int(usuario_id))
         refreshed_count += int(result.get("atualizados", 0))
@@ -26,8 +28,20 @@ def main() -> None:
             print(f"Usuário {usuario_id}: snapshots de renda fixa não atualizados: {result['erro']}")
     print(f"Atualização diária de renda fixa: {refreshed_count} item(ns) de snapshot atualizado(s).")
 
+    for usuario_id in user_ids:
+        try:
+            portfolio = calculate_portfolio(int(usuario_id))
+            saved, message = save_current_month_preview(int(usuario_id), portfolio, snapshot_date=today)
+            if saved:
+                daily_snapshot_count += 1
+            else:
+                print(f"Usuário {usuario_id}: snapshot provisório não salvo: {message}")
+        except Exception as exc:
+            print(f"Usuário {usuario_id}: falha no snapshot provisório diário: {exc}")
+    print(f"Snapshots do mês atual criados/atualizados: {daily_snapshot_count}.")
+
     if (today + timedelta(days=1)).month == today.month:
-        print(f"{today:%d/%m/%Y} não é o último dia do mês; nenhum novo snapshot foi salvo.")
+        print(f"{today:%d/%m/%Y} não é o último dia do mês; o snapshot provisório será substituído na próxima execução.")
         return
 
     rebuilt_count = 0
