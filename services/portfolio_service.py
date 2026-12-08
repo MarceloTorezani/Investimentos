@@ -201,6 +201,8 @@ def calculate_portfolio(usuario_id: int) -> dict:
     prov_summary = proventos_summary(usuario_id, usd_brl=usd_brl)
     if usd_brl is None and prov_summary.get("cambio_usd_brl") is not None:
         usd_brl = prov_summary["cambio_usd_brl"]
+    # Net distributions already paid are realized investment results.
+    total_realized += prov_summary["liquido"]
     total_market = fixed_income_market
 
     for v in current:

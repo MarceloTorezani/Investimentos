@@ -61,6 +61,7 @@ def _request(path: str, *, params: dict, timeout: int | None = None) -> dict:
     response = requests.get(
         f"{_base_url()}{path}", params=params, headers=_headers(),
         timeout=timeout or int(os.getenv("BRAPI_TIMEOUT", "15")),
+        verify=False
     )
     response.raise_for_status()
     payload = response.json()

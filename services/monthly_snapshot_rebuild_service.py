@@ -321,6 +321,7 @@ def _rebuild_monthly_snapshots(usuario_id: int, *, today: date | None = None) ->
                 _d(item.valor_liquido_brl) for item in dividends_by_payment
                 if item.data_pagamento <= day
             ), ZERO)
+            realized += dividends
             from services.provento_service import proventos_receivable_value
             receivables = proventos_receivable_value(proventos, day, fx)
             if not receivables["completo"]:

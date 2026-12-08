@@ -141,6 +141,39 @@ def save_daily_snapshot(
     return True, f"Snapshot de {snapshot_date:%d/%m/%Y} salvo com sucesso."
 
 
+def save_current_month_preview(usuario_id: int, portfolio: dict, snapshot_date: date | None = None) -> tuple[bool, str]:
+    """Keep one replaceable current-month snapshot until its month-end close."""
+    snapshot_date = snapshot_date or _now_sp().date()
+    next_month = (
+        date(snapshot_date.year + 1, 1, 1)
+        if snapshot_date.month == 12
+        else date(snapshot_date.year, snapshot_date.month + 1, 1)
+    )
+    month_start = snapshot_date.replace(day=1)
+    month_end = next_month - timedelta(days=1)
+
+    saved, message = save_daily_snapshot(
+        usuario_id, portfolio, force=True, snapshot_date=snapshot_date,
+    )
+    if not saved:
+        return False, message
+
+    # The current day replaces an earlier provisional day. Preserve the
+    # finalized month-end record and all snapshots from other months.
+    with get_session() as db:
+        month_rows = db.scalars(select(PortfolioSnapshot).where(
+            PortfolioSnapshot.usuario_id == usuario_id,
+            PortfolioSnapshot.data_snapshot >= month_start,
+            PortfolioSnapshot.data_snapshot <= month_end,
+            PortfolioSnapshot.data_snapshot != snapshot_date,
+        )).all()
+        for row in month_rows:
+            if row.data_snapshot != month_end:
+                db.delete(row)
+        db.commit()
+    return True, message
+
+
 def list_snapshots(usuario_id: int, limit: int = 1200) -> list[PortfolioSnapshot]:
     with get_session() as db:
         rows = db.scalars(
@@ -321,6 +354,7 @@ def recalculate_snapshots(usuario_id: int) -> dict[str, object]:
                     and provento.data_pagamento is not None
                     and provento.data_pagamento <= snapshot.data_snapshot
                 ), ZERO)
+                realized += dividends
                 wealth = market_total + cash_value + _d(receivables["valor_brl"])
                 result_total = market_total + _d(receivables["valor_brl"]) + sales + dividends - purchases
                 return_pct = result_total / purchases * Decimal("100") if purchases > ZERO else ZERO
