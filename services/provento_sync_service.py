@@ -121,6 +121,7 @@ class BrapiProventoProvider:
             "startDate": start_date.isoformat(),
             "endDate": end_date.isoformat(),
             "sortOrder": "asc",
+            "includeRaw": "true",
         })
         # v2 dividend endpoints return `dividends`; tolerate wrapped quote responses too.
         events = payload.get("dividends")
@@ -129,7 +130,7 @@ class BrapiProventoProvider:
             events = []
             for result in results:
                 data = result.get("data") or result
-                events.extend(data.get("cashDividends") or [])
+                events.extend(data.get("dividends") or [])
                 dividends_data = data.get("dividendsData") or {}
                 events.extend(dividends_data.get("cashDividends") or [])
         return events or []
@@ -264,10 +265,16 @@ def _normalize_brapi_event(event: dict, asset_type: str):
     market = "USA" if asset_type in {"STOCK", "ETF"} else "B3"
     data_com, data_ex = resolve_provento_dates(data_com, data_ex, market)
     eligibility = data_com or (_previous_business_day(data_ex) if data_ex else None)
-    rate = _d(event.get("rate"))
+    # BRAPI's adjusted rate already reflects corporate actions. Position
+    # quantity is independently reconstructed at eligibility, so use rawRate
+    # to avoid applying bonus/split adjustments twice.
+    rate = _d(event.get("rawRate"))
+    if rate <= 0:
+        rate = _d(event.get("rate"))
+    adjusted_rate = _d(event.get("rate"))
     if rate <= 0 or eligibility is None:
         return None
-    return tipo, data_com, data_ex, data_pagamento, eligibility, rate
+    return tipo, data_com, data_ex, data_pagamento, eligibility, rate, adjusted_rate
 
 
 def _normal_type(value: str) -> str:
@@ -284,7 +291,8 @@ def _normal_type(value: str) -> str:
 def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
                     data_com: date | None, data_ex: date | None,
                     payment_date: date | None, rate: Decimal,
-                    quantity: Decimal, allowed_event_keys: set[str] | None = None) -> Provento | None:
+                    quantity: Decimal, allowed_event_keys: set[str] | None = None,
+                    provider_adjusted_rate: Decimal | None = None) -> Provento | None:
     candidates = db.scalars(select(Provento).where(
         Provento.usuario_id == usuario_id,
         Provento.ativo_id == ativo_id,
@@ -295,17 +303,27 @@ def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
         ),
     )).all()
     tolerance = Decimal("0.000001")
+    automatic_candidates = []
     for item in candidates:
         item_origin = getattr(item, "origem", "MANUAL")
         item_key = getattr(item, "chave_externa", None)
+        same_event_dates = (
+            getattr(item, "data_com", None) == data_com
+            and getattr(item, "data_ex", None) == data_ex
+            and getattr(item, "data_pagamento", None) == payment_date
+        )
         if (allowed_event_keys is not None and item_origin != "MANUAL"
                 and item_origin != "YFINANCE" and item_key
-                and item_key not in allowed_event_keys):
+                and item_key not in allowed_event_keys and not same_event_dates):
             continue
         if _normal_type(item.tipo) != _normal_type(tipo):
             continue
         existing_rate = _d(item.valor_por_unidade)
-        if existing_rate and abs(existing_rate - rate) <= tolerance:
+        if existing_rate and (
+            abs(existing_rate - rate) <= tolerance
+            or (provider_adjusted_rate is not None
+                and abs(existing_rate - provider_adjusted_rate) <= tolerance)
+        ):
             return item
         # Manually entered rates may be rounded to cents. Require quantity and gross
         # to match before treating a rounded rate as the same event.
@@ -321,6 +339,14 @@ def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
             if (abs(implied - rate) <= Decimal("0.005")
                     and abs(existing_quantity - quantity) <= Decimal("0.00000001")):
                 return item
+        # If the provider's adjusted rate is unavailable, a single automatic
+        # event with identical dates is still safe to update. Never guess among
+        # multiple same-date events; BRAPI's adjusted rate above disambiguates
+        # those when rawRate differs.
+        if same_event_dates and item_origin not in {"MANUAL", "YFINANCE"}:
+            automatic_candidates.append(item)
+    if len(automatic_candidates) == 1:
+        return automatic_candidates[0]
     return None
 
 
@@ -360,7 +386,8 @@ def _upsert_event(db, sync_id: int, uid: int, asset: Ativo, source: str,
                   data_ex: date | None, payment_date: date | None,
                   rate: Decimal, quantity: Decimal, currency: str,
                   status: str, note: str, stats: SyncStats,
-                  brapi: BrapiProventoProvider, dry_run: bool) -> None:
+                  brapi: BrapiProventoProvider, dry_run: bool,
+                  provider_adjusted_rate: Decimal | None = None) -> None:
     gross = quantity * rate
     if gross <= 0:
         stats.eventos_ignorados += 1
@@ -370,6 +397,7 @@ def _upsert_event(db, sync_id: int, uid: int, asset: Ativo, source: str,
     existing = existing_key or _match_existing(
         db, uid, asset.id, tipo, data_com, data_ex, payment_date, rate, quantity,
         allowed_event_keys={event_key, legacy_key},
+        provider_adjusted_rate=provider_adjusted_rate,
     )
     if existing:
         if existing.origem == "MANUAL":
@@ -522,6 +550,7 @@ def sync_proventos(historico: bool = False, days_back: int = 120,
                         source, currency = "BUSINESSQUANT", "USD"
                     stats.eventos_consultados += len(events)
                     for event in events:
+                        provider_adjusted_rate = None
                         if source == "BUSINESSQUANT":
                             data_ex = _date_from_value(event.get("ex_date"))
                             data_com = _previous_business_day(data_ex, "USA") if data_ex else None
@@ -537,7 +566,8 @@ def sync_proventos(historico: bool = False, days_back: int = 120,
                             if parsed is None:
                                 stats.eventos_ignorados += 1
                                 continue
-                            tipo, data_com, data_ex, payment_date, eligibility, rate = parsed
+                            (tipo, data_com, data_ex, payment_date, eligibility,
+                             rate, provider_adjusted_rate) = parsed
                             symbol = str(event.get("symbol") or asset.codigo).upper()
                             note = str(event.get("remarks") or "Importado via BRAPI; imposto não informado pela API.")
                         reference_date = data_com or data_ex or payment_date
@@ -567,6 +597,7 @@ def sync_proventos(historico: bool = False, days_back: int = 120,
                                 db, int(log.id), uid, asset, source, key, tipo,
                                 data_com, data_ex, payment_date, rate, quantity,
                                 currency, status, note, stats, brapi, dry_run,
+                                provider_adjusted_rate=provider_adjusted_rate,
                             )
                             if not dry_run:
                                 cash_users.add(int(uid))
