@@ -22,6 +22,7 @@ from services.corporate_action_math import quantity_after_history
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal("0")
+MIN_DAILY_SYNC_WINDOW_DAYS = 731
 
 
 def _d(value) -> Decimal:
@@ -497,14 +498,19 @@ def _upsert_event(db, sync_id: int, uid: int, asset: Ativo, source: str,
            else "Provento histórico importado sem regra de imposto aplicável; confirmação pendente.")
 
 
-def sync_proventos(historico: bool = False, days_back: int = 120,
-                   days_forward: int = 30, usuario_id: int | None = None,
+def sync_proventos(historico: bool = False, days_back: int = 731,
+                   days_forward: int = 731, usuario_id: int | None = None,
                    start_date: date | None = None, end_date: date | None = None,
                    dry_run: bool = False) -> SyncStats:
     from dotenv import load_dotenv
     load_dotenv()
 
     today = date.today()
+    if not historico:
+        # Keep at least two full years on both sides of today, including leap
+        # years, even when an older deployment still has smaller .env values.
+        days_back = max(int(days_back), MIN_DAILY_SYNC_WINDOW_DAYS)
+        days_forward = max(int(days_forward), MIN_DAILY_SYNC_WINDOW_DAYS)
     end_date = end_date or (today if historico else today + timedelta(days=days_forward))
     requested_start = start_date or (date(1900, 1, 1) if historico else today - timedelta(days=days_back))
     stats = SyncStats()
