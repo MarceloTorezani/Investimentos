@@ -32,8 +32,8 @@ if __name__ == "__main__":
     init_db()
     stats = sync_proventos(
         historico=args.historico,
-        days_back=int(os.getenv("PROVENTO_SYNC_DAYS_BACK", "120")),
-        days_forward=int(os.getenv("PROVENTO_SYNC_DAYS_FORWARD", "30")),
+        days_back=int(os.getenv("PROVENTO_SYNC_DAYS_BACK", "731")),
+        days_forward=int(os.getenv("PROVENTO_SYNC_DAYS_FORWARD", "731")),
         usuario_id=args.usuario_id,
         start_date=args.start_date,
         end_date=args.end_date,
