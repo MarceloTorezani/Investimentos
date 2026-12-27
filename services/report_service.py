@@ -1,6 +1,7 @@
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload
@@ -22,6 +23,7 @@ from services.inflation_service import (
     rate_map,
 )
 from services.provento_service import proventos_receivable_value
+from services.performance_service import _xirr
 
 ZERO = Decimal("0")
 ASSET_LABELS = {
@@ -81,6 +83,48 @@ def _dietz_interval(
         return None
     result = (end_value - begin_value - total_flow) / denominator
     return result if result > Decimal("-1") else None
+
+
+def _xirr_between(
+    start: date, end: date, begin_value: Decimal, end_value: Decimal,
+    events: list[tuple[date, Decimal]], inflation_rates: dict | None = None,
+) -> float | None:
+    """Return annualized XIRR between two valuations, optionally in real BRL."""
+    if end <= start:
+        return None
+    flows: list[tuple[date, float]] = []
+    if begin_value > ZERO:
+        flows.append((start, -float(begin_value)))
+    for event_date, amount in events:
+        if not start < event_date <= end:
+            continue
+        adjusted_amount = amount
+        if inflation_rates is not None:
+            factor, _ = ipca_factor_between_months(start, event_date, inflation_rates)
+            if factor is None or factor <= ZERO:
+                return None
+            adjusted_amount = amount / factor
+        if adjusted_amount:
+            flows.append((event_date, float(adjusted_amount)))
+    adjusted_terminal = end_value
+    if inflation_rates is not None:
+        factor, _ = ipca_factor_between_months(start, end, inflation_rates)
+        if factor is None or factor <= ZERO:
+            return None
+        adjusted_terminal = end_value / factor
+    if adjusted_terminal > ZERO:
+        flows.append((end, float(adjusted_terminal)))
+    return _xirr(flows)
+
+
+def _xirr_total_return(annualized_rate: float | None, start: date, end: date) -> float | None:
+    """Convert annualized XIRR to total return over the observed day count."""
+    if annualized_rate is None or end <= start or annualized_rate <= -1:
+        return None
+    try:
+        return ((1 + annualized_rate) ** ((end - start).days / 365.0) - 1) * 100
+    except (OverflowError, ValueError):
+        return None
 
 
 def report_asset_options(usuario_id: int, asset_filter: str = "Todas") -> list[str]:
@@ -186,15 +230,17 @@ def build_investment_report(
     asset_code: str | None = None, provento_date_basis: str = "Pagamento",
 ) -> dict[str, list[dict]]:
     """Build user-scoped reporting rows; tax values mirror the amounts stored in the app."""
+    today = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+    report_data_end = max(end, today)
     with get_session() as db:
         operations = db.scalars(select(Operacao).options(joinedload(Operacao.ativo)).where(
             Operacao.usuario_id == usuario_id,
-            Operacao.data_operacao <= end,
+            Operacao.data_operacao <= report_data_end,
         ).order_by(Operacao.data_operacao, Operacao.id)).all()
         asset_ids = sorted({int(op.ativo_id) for op in operations})
         actions = db.scalars(select(CorporateAction).where(
             CorporateAction.ativo_id.in_(asset_ids),
-            CorporateAction.data_evento <= end,
+            CorporateAction.data_evento <= report_data_end,
         ).order_by(CorporateAction.data_evento, CorporateAction.id)).all() if asset_ids else []
         proventos = db.scalars(select(Provento).options(joinedload(Provento.ativo)).where(
             Provento.usuario_id == usuario_id,
@@ -207,11 +253,11 @@ def build_investment_report(
         ).order_by(RendaFixa.data_aplicacao, RendaFixa.id)).all()
         rf_movements = db.scalars(select(RendaFixaMovimentacao).where(
             RendaFixaMovimentacao.usuario_id == usuario_id,
-            RendaFixaMovimentacao.data_movimentacao <= end,
+            RendaFixaMovimentacao.data_movimentacao <= report_data_end,
         ).order_by(RendaFixaMovimentacao.data_movimentacao, RendaFixaMovimentacao.id)).all()
         snapshots = db.scalars(select(PortfolioSnapshot).where(
             PortfolioSnapshot.usuario_id == usuario_id,
-            PortfolioSnapshot.data_snapshot <= end,
+            PortfolioSnapshot.data_snapshot <= report_data_end,
         ).order_by(PortfolioSnapshot.data_snapshot)).all()
         snapshot_ids = [int(snapshot.id) for snapshot in snapshots]
         snapshot_equity_items = db.scalars(select(PortfolioSnapshotItem).where(
@@ -227,7 +273,7 @@ def build_investment_report(
     reinvested_by_provento = defaultdict(lambda: ZERO)
     for reinvestment in reinvestments:
         reinvested_by_provento[int(reinvestment.provento_id)] += _d(reinvestment.valor_reinvestido)
-    operations_result, pending_basis = _realized_equity_by_operation(operations, actions, end)
+    operations_result, pending_basis = _realized_equity_by_operation(operations, actions, report_data_end)
     rf_result = _realized_fixed_income_by_movement(rf_movements)
     operations_by_asset = defaultdict(list)
     actions_by_asset = defaultdict(list)
@@ -371,6 +417,18 @@ def build_investment_report(
         if (record := record_by_id.get(int(movement.renda_fixa_id))) is not None
         and _matches_report_filter("Renda fixa", record.tesouro_titulo or record.descricao, asset_filter, asset_code)
     ]
+    cashflow_events: list[tuple[date, Decimal]] = []
+    for op in selected_operations_all:
+        amount = _d(op.valor_total) * (_d(op.cambio_brl) or Decimal("1"))
+        cashflow_events.append((op.data_operacao, -amount if op.tipo == "COMPRA" else amount))
+    for movement in selected_fixed_movements:
+        amount = _d(movement.valor)
+        cashflow_events.append((
+            movement.data_movimentacao,
+            -amount if movement.tipo in {"APLICACAO", "IMPOSTO"} else amount,
+        ))
+    for provento in received_proventos:
+        cashflow_events.append((provento.data_pagamento, _d(provento.valor_liquido_brl)))
 
     all_snapshot_rows = []
     previous_snapshot = None
@@ -446,31 +504,19 @@ def build_investment_report(
         receivable_result = selected_receivables if not is_whole_portfolio else _d(snapshot.patrimonio_brl) - position_market - cash_value
         result_total = position_market + receivable_result + sales_to_date + dividends_to_date - purchases_to_date
         unrealized = position_market - cost
-        total_return = result_total / purchases_to_date * Decimal("100") if purchases_to_date > ZERO else ZERO
+        return_value = position_market + selected_receivables
 
         received_interval = ZERO
-        flow_events = []
-        interval_start = previous_snapshot.data_snapshot if previous_snapshot is not None else snapshot.data_snapshot
-        for op in selected_operations_all:
-            if interval_start < op.data_operacao <= snapshot.data_snapshot:
-                amount = _d(op.valor_total) * (_d(op.cambio_brl) or Decimal("1"))
-                flow_events.append((op.data_operacao, amount if op.tipo == "COMPRA" else -amount))
-        for movement in selected_fixed_movements:
-            if interval_start < movement.data_movimentacao <= snapshot.data_snapshot:
-                amount = _d(movement.valor)
-                flow_events.append((movement.data_movimentacao, amount if movement.tipo in {"APLICACAO", "IMPOSTO"} else -amount))
         for provento in received_proventos:
-            if interval_start < provento.data_pagamento <= snapshot.data_snapshot:
+            if previous_snapshot is not None and previous_snapshot.data_snapshot < provento.data_pagamento <= snapshot.data_snapshot:
                 amount = _d(provento.valor_liquido_brl)
                 received_interval += amount
-                flow_events.append((provento.data_pagamento, -amount))
 
-        interval_return = None
-        annualized = None
+        interval_xirr = None
         if previous_snapshot is not None and previous_value is not None:
-            interval_return = _dietz_interval(
-                previous_value, wealth, flow_events,
+            interval_xirr = _xirr_between(
                 previous_snapshot.data_snapshot, snapshot.data_snapshot,
+                previous_value, return_value, cashflow_events,
             )
 
         row = {
@@ -485,45 +531,59 @@ def build_investment_report(
             "Resultado realizado (R$)": float(realized_to_date),
             "Resultado não realizado (R$)": float(unrealized),
             "Resultado total (R$)": float(result_total),
-            "Rentabilidade (%)": float(interval_return * Decimal("100")) if interval_return is not None else None,
+            "Rentabilidade (%)": None,
             "Rentabilidade Total (%)": None,
             "Rentabilidade anualizada (%)": None,
-            "_interval_return": interval_return,
+            "_interval_xirr": interval_xirr,
             "Compras acumuladas (R$)": float(purchases_to_date),
             "Vendas acumuladas (R$)": float(sales_to_date),
-            "_value": wealth,
+            "_value": return_value,
         }
         all_snapshot_rows.append(row)
-        previous_snapshot, previous_value = snapshot, wealth
+        previous_snapshot, previous_value = snapshot, return_value
     baseline = next((row for row in reversed(all_snapshot_rows) if row["Data"] < start), None)
     period_rows = [row for row in all_snapshot_rows if start <= row["Data"] <= end]
-    if baseline is not None:
-        growth_start = baseline["Data"]
-        period_growth = Decimal("1")
-        for row in period_rows:
-            rate = row.get("_interval_return")
-            if rate is not None:
-                period_growth *= Decimal("1") + rate
-            elapsed = (row["Data"] - growth_start).days
-            row["Rentabilidade Total (%)"] = float(period_growth - Decimal("1")) * 100
-            if elapsed > 0 and period_growth > ZERO:
-                row["Rentabilidade anualizada (%)"] = float(
-                    (period_growth ** (Decimal("365") / Decimal(elapsed)) - Decimal("1")) * Decimal("100")
-                )
-    elif period_rows:
-        period_growth = Decimal("1")
-        growth_start = period_rows[0]["Data"]
-        for row in period_rows:
-            rate = row.get("_interval_return")
-            if rate is not None:
-                period_growth *= Decimal("1") + rate
-            row["Rentabilidade Total (%)"] = float(period_growth - Decimal("1")) * 100
-            elapsed = (row["Data"] - growth_start).days
-            if elapsed > 0 and period_growth > ZERO:
-                row["Rentabilidade anualizada (%)"] = float(
-                    (period_growth ** (Decimal("365") / Decimal(elapsed)) - Decimal("1")) * Decimal("100")
-                )
+    for row in period_rows:
+        interval_rate = row.get("_interval_xirr")
+        if interval_rate is not None:
+            interval_start = next(
+                (previous["Data"] for previous in reversed(all_snapshot_rows) if previous["Data"] < row["Data"]),
+                None,
+            )
+            if interval_start is not None:
+                row["Rentabilidade (%)"] = _xirr_total_return(interval_rate, interval_start, row["Data"])
+        base_row = baseline or (period_rows[0] if period_rows else None)
+        if base_row is not None and row["Data"] > base_row["Data"]:
+            cumulative_rate = _xirr_between(
+                base_row["Data"], row["Data"], _d(base_row["_value"]), _d(row["_value"]), cashflow_events,
+            )
+            row["Rentabilidade Total (%)"] = _xirr_total_return(cumulative_rate, base_row["Data"], row["Data"])
+            row["Rentabilidade anualizada (%)"] = cumulative_rate * 100 if cumulative_rate is not None else None
     snapshot_rows = [row for row in all_snapshot_rows if start <= row["Data"] <= end]
+
+    current_month_start = today.replace(day=1)
+    current_month_rows = [
+        row for row in all_snapshot_rows
+        if current_month_start <= row["Data"] <= today
+    ]
+    previous_month_rows = [row for row in all_snapshot_rows if row["Data"] < current_month_start]
+    current_month = {"data": None, "ganho_brl": None, "rentabilidade_pct": None}
+    if current_month_rows and previous_month_rows:
+        month_base = previous_month_rows[-1]
+        month_latest = current_month_rows[-1]
+        month_xirr = _xirr_between(
+            month_base["Data"], month_latest["Data"],
+            _d(month_base["_value"]), _d(month_latest["_value"]), cashflow_events,
+        )
+        month_flows = sum((
+            amount for event_date, amount in cashflow_events
+            if month_base["Data"] < event_date <= month_latest["Data"]
+        ), ZERO)
+        current_month = {
+            "data": month_latest["Data"],
+            "ganho_brl": float(_d(month_latest["_value"]) - _d(month_base["_value"]) + month_flows),
+            "rentabilidade_pct": _xirr_total_return(month_xirr, month_base["Data"], month_latest["Data"]),
+        }
 
     real_snapshot_rows, real_position_rows, ipca_status, ipca_competence = _real_valuation_rows(
         operations, actions, rf_movements, snapshots,
@@ -651,6 +711,7 @@ def build_investment_report(
     ), ZERO)
     return {
         "snapshots": [{key: value for key, value in row.items() if not key.startswith("_")} for row in snapshot_rows],
+        "mes_atual": current_month,
         "proventos_liquidos_periodo": float(paid_net_period),
         "rentabilidade_real_mensal": real_snapshot_rows,
         "posicoes_corrigidas": real_position_rows,
@@ -672,6 +733,28 @@ def _real_valuation_rows(
         return [], [], "Não há snapshots no período para calcular a rentabilidade real.", None
 
     record_by_id = {int(record.id): record for record in rf_records}
+    real_cashflow_events: list[tuple[date, Decimal]] = []
+    for operation in operations:
+        if not _matches_report_filter(_asset_label(operation.ativo), operation.ativo.codigo, asset_filter, asset_code):
+            continue
+        amount = _d(operation.valor_total) * (_d(operation.cambio_brl) or Decimal("1"))
+        real_cashflow_events.append((operation.data_operacao, -amount if operation.tipo == "COMPRA" else amount))
+    for movement in rf_movements:
+        record = record_by_id.get(int(movement.renda_fixa_id))
+        if record is None or not _matches_report_filter(
+            "Renda fixa", record.tesouro_titulo or record.descricao, asset_filter, asset_code,
+        ):
+            continue
+        amount = _d(movement.valor)
+        real_cashflow_events.append((
+            movement.data_movimentacao,
+            -amount if movement.tipo in {"APLICACAO", "IMPOSTO"} else amount,
+        ))
+    for provento in proventos:
+        if (provento.status == "PAGO" and provento.imposto_confirmado
+                and provento.data_pagamento is not None and provento.valor_liquido_brl is not None
+                and _matches_report_filter(_asset_label(provento.ativo), provento.ativo.codigo, asset_filter, asset_code)):
+            real_cashflow_events.append((provento.data_pagamento, _d(provento.valor_liquido_brl)))
 
     earliest_dates = [
         operation.data_operacao for operation in operations
@@ -708,6 +791,7 @@ def _real_valuation_rows(
 
     rows = []
     details_by_snapshot = {}
+    return_values_by_snapshot = {}
     for snapshot in snapshots:
         snapshot_id = int(snapshot.id)
         positions = [
@@ -737,6 +821,7 @@ def _real_valuation_rows(
         nominal_cost = ZERO
         dividends_received = ZERO
         dividends_real_corrected = ZERO
+        receivables_total = ZERO
         for item in positions:
             market = _d(item.valor_mercado_brl)
             nominal_cost += _d(item.custo_posicao_brl)
@@ -804,27 +889,21 @@ def _real_valuation_rows(
             else:
                 dividends_real_corrected += net_value * factor
 
+        snapshot_fx = _d(snapshot.usd_brl) if snapshot.usd_brl is not None else None
+        for provento in proventos:
+            if not _matches_report_filter(_asset_label(provento.ativo), provento.ativo.codigo, asset_filter, asset_code):
+                continue
+            amount = _receivable_brl(provento, snapshot.data_snapshot, snapshot_fx)
+            if amount is None:
+                issues.append(f"Recebível sem valor BRL para {provento.ativo.codigo}")
+            else:
+                receivables_total += amount
+        terminal_value = market_total + receivables_total
+        return_values_by_snapshot[snapshot_id] = terminal_value
+
         status = "Disponível" if not issues else "IPCA/custo incompleto"
         real_gain = market_total + dividends_real_corrected - corrected_total if not issues else None
         real_return = (real_gain / corrected_total * Decimal("100")) if real_gain is not None and corrected_total > ZERO else None
-        earliest_dates = [
-            op.data_operacao for op in operations
-            if _matches_report_filter(_asset_label(op.ativo), op.ativo.codigo, asset_filter, asset_code)
-            and op.tipo == "COMPRA" and op.data_operacao <= snapshot.data_snapshot
-        ]
-        earliest_dates.extend(
-            movement.data_movimentacao for movement in rf_movements
-            if movement.tipo == "APLICACAO" and movement.data_movimentacao <= snapshot.data_snapshot
-            and (record := record_by_id.get(int(movement.renda_fixa_id))) is not None
-            and _matches_report_filter("Renda fixa", record.tesouro_titulo or record.descricao, asset_filter, asset_code)
-        )
-        elapsed = (snapshot.data_snapshot - min(earliest_dates)).days if earliest_dates else 0
-        real_annualized = None
-        if real_return is not None and elapsed > 0 and Decimal("1") + real_return / Decimal("100") > ZERO:
-            real_annualized = (
-                (Decimal("1") + real_return / Decimal("100")) ** (Decimal("365") / Decimal(elapsed))
-                - Decimal("1")
-            ) * Decimal("100")
         rows.append({
             "Data": snapshot.data_snapshot,
             "IPCA corrigido até": (
@@ -847,11 +926,32 @@ def _real_valuation_rows(
             "Custo econômico corrigido (R$)": float(corrected_total) if not issues else None,
             "Resultado real das posições (R$)": float(real_gain) if real_gain is not None else None,
             "Rentabilidade real das posições (%)": float(real_return) if real_return is not None else None,
-            "Rentabilidade real (%)": float(real_return) if real_return is not None else None,
-            "Rentabilidade real anualizada (%)": float(real_annualized) if real_annualized is not None else None,
+            "Rentabilidade real (%)": None,
+            "Rentabilidade real anualizada (%)": None,
             "Pendências": "; ".join(dict.fromkeys(issues)),
+            "_snapshot_id": snapshot_id,
         })
         details_by_snapshot[snapshot_id] = corrected_rows
+
+    period_snapshots = [snapshot for snapshot in snapshots if start <= snapshot.data_snapshot <= end]
+    base_snapshot = next((snapshot for snapshot in reversed(snapshots) if snapshot.data_snapshot < start), None)
+    if base_snapshot is None and period_snapshots:
+        base_snapshot = period_snapshots[0]
+    base_value = return_values_by_snapshot.get(int(base_snapshot.id)) if base_snapshot else None
+    for row in rows:
+        if base_snapshot is None or base_value is None or row["Data"] <= base_snapshot.data_snapshot:
+            continue
+        terminal = return_values_by_snapshot.get(int(row["_snapshot_id"]))
+        if terminal is None:
+            continue
+        real_rate = _xirr_between(
+            base_snapshot.data_snapshot, row["Data"], base_value, terminal,
+            real_cashflow_events, inflation_rates=rates,
+        )
+        row["Rentabilidade real (%)"] = _xirr_total_return(
+            real_rate, base_snapshot.data_snapshot, row["Data"],
+        )
+        row["Rentabilidade real anualizada (%)"] = real_rate * 100 if real_rate is not None else None
 
     latest_valid = next((snap for snap in reversed(snapshots) if start <= snap.data_snapshot <= end and next(
         (row for row in rows if row["Data"] == snap.data_snapshot and row["Status"] == "Disponível"), None
@@ -867,4 +967,7 @@ def _real_valuation_rows(
         status_text += "; o valor será substituído quando a BRAPI publicar o realizado"
     if not latest_valid:
         status_text += "; não foi possível corrigir todas as posições de um fechamento no período"
-    return [row for row in rows if start <= row["Data"] <= end], details, status_text, last_competence
+    return [
+        {key: value for key, value in row.items() if not key.startswith("_")}
+        for row in rows if start <= row["Data"] <= end
+    ], details, status_text, last_competence
