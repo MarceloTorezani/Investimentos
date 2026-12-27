@@ -76,9 +76,9 @@ def render_relatorios() -> None:
     latest_snapshot = report["snapshots"][-1] if report["snapshots"] else None
     latest_real_row = next((
         row for row in reversed(report["rentabilidade_real_mensal"])
-        if row.get("Status") == "Disponível"
+        if row.get("Rentabilidade real anualizada (%)") is not None
     ), None)
-    a, b, c, d, e = st.columns(5)
+    a, b, c, d, e, f, g = st.columns(7)
     a.metric("Patrimônio", _brl(latest_snapshot["Patrimônio (R$)"]) if latest_snapshot else "—")
     b.metric("Custo das compras/aplicações", _brl(purchases))
     c.metric("Proventos líquidos recebidos", _brl(report["proventos_liquidos_periodo"]))
@@ -91,6 +91,19 @@ def render_relatorios() -> None:
         "Rentabilidade anualizada acima da inflação",
         f"{latest_real_row['Rentabilidade real anualizada (%)']:.2f}%"
         if latest_real_row and latest_real_row.get("Rentabilidade real anualizada (%)") is not None else "—",
+    )
+    current_month = report["mes_atual"]
+    f.metric(
+        "Ganho absoluto no mês atual",
+        _brl(current_month["ganho_brl"]) if current_month.get("ganho_brl") is not None else "—",
+        help=(f"Até {current_month['data']:%d/%m/%Y}; desconta compras/aplicações e considera vendas e proventos como retiradas."
+              if current_month.get("data") else "Requer snapshot do mês atual e um snapshot anterior para comparação."),
+    )
+    g.metric(
+        "Ganho percentual no mês atual",
+        f"{current_month['rentabilidade_pct']:.2f}%"
+        if current_month.get("rentabilidade_pct") is not None else "—",
+        help="Retorno acumulado no mês derivado da XIRR do período.",
     )
     st.caption(
         "Os totais refletem os lançamentos e impostos armazenados no sistema. "
@@ -137,6 +150,7 @@ def render_relatorios() -> None:
                 "Rentabilidade anualizada (%)",
             ]
             st.dataframe(monthly[columns], use_container_width=True, hide_index=True)
+            st.caption("Rentabilidade e rentabilidade total são retornos do período obtidos pela XIRR; a anualizada é a própria taxa XIRR.")
 
     with tabs[1]:
         st.subheader("Custo econômico e retorno acima do IPCA")
@@ -162,6 +176,7 @@ def render_relatorios() -> None:
                 "Rentabilidade real (%)", "Rentabilidade real anualizada (%)",
             ]
             st.dataframe(real_frame[real_columns], use_container_width=True, hide_index=True)
+            st.caption("Rentabilidade real total e anualizada usam XIRR com os fluxos e valores finais corrigidos pelo IPCA.")
             if report["posicoes_corrigidas"]:
                 st.subheader("Posições no último fechamento com IPCA completo")
                 st.dataframe(pd.DataFrame(report["posicoes_corrigidas"]), use_container_width=True, hide_index=True)
