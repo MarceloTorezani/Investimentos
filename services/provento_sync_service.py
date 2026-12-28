@@ -304,7 +304,6 @@ def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
         ),
     )).all()
     tolerance = Decimal("0.000001")
-    automatic_candidates = []
     for item in candidates:
         item_origin = getattr(item, "origem", "MANUAL")
         item_key = getattr(item, "chave_externa", None)
@@ -340,14 +339,10 @@ def _match_existing(db, usuario_id: int, ativo_id: int, tipo: str,
             if (abs(implied - rate) <= Decimal("0.005")
                     and abs(existing_quantity - quantity) <= Decimal("0.00000001")):
                 return item
-        # If the provider's adjusted rate is unavailable, a single automatic
-        # event with identical dates is still safe to update. Never guess among
-        # multiple same-date events; BRAPI's adjusted rate above disambiguates
-        # those when rawRate differs.
-        if same_event_dates and item_origin not in {"MANUAL", "YFINANCE"}:
-            automatic_candidates.append(item)
-    if len(automatic_candidates) == 1:
-        return automatic_candidates[0]
+        # Do not adopt an automatic event based only on matching dates. Several
+        # distinct BRAPI distributions can share COM/EX/payment dates. A raw
+        # event is matched by its exact raw rate or by the provider's adjusted
+        # rate for reconciliation with rows written before includeRaw=true.
     return None
 
 
